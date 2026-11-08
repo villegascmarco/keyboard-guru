@@ -25,6 +25,20 @@ final class WindowManager {
     private let dimOverlays = DimOverlays()
     private let tabBars = TabBars()
     private let stripIndicator = StripIndicator()
+    private let animator = WindowAnimator()
+    private let slide = SlideTransition()
+    /// Moves collected while a command lays out, played as one slide.
+    private var pendingMoves: [(move: SlideTransition.Move, screen: NSScreen)] = []
+    /// Screen of the strip currently being laid out.
+    private var layoutScreen: NSScreen?
+    /// Whether snapshot slides can be used for the current command.
+    private var useSlide = false
+    /// True while a user command is laying out, so moves are animated.
+    private var animateLayout = false
+    /// Window that is about to receive focus; shown as focused right away.
+    private var focusOverride: CGWindowID?
+    /// Focused window from the last full decoration pass (reused per frame).
+    private var lastFocusedID: CGWindowID?
     /// Strip whose map should be shown after the next layout (set while a shortcut runs).
     private var indicatorStrip: Strip?
 
@@ -33,6 +47,8 @@ final class WindowManager {
 
     init(settings: AppSettings) {
         self.settings = settings
+        animator.onFrame = { [weak self] in self?.updateDecorations(refreshFocus: false) }
+        slide.onFinish = { [weak self] in self?.updateDecorations() }
     }
 
     // MARK: - Lifecycle
@@ -43,6 +59,7 @@ final class WindowManager {
         isRunning = true
         rebuildStrips()
         reconcile(initial: true)
+        slide.prefetch()
 
         let nc = NSWorkspace.shared.notificationCenter
         let names: [Notification.Name] = [
@@ -79,6 +96,7 @@ final class WindowManager {
     func stop() {
         guard isRunning else { return }
         isRunning = false
+        slide.finishNow()
         reconcileTimer?.invalidate()
         reconcileTimer = nil
         workspaceTokens.forEach {
@@ -321,6 +339,7 @@ final class WindowManager {
 
     private func layout(_ strip: Strip, decorate: Bool = true) {
         guard let screen = screen(for: strip) else { return }
+        layoutScreen = screen
         strip.clampFocus()
         let area = workArea(for: screen)
         let gap = CGFloat(settings.gap)
@@ -356,8 +375,10 @@ final class WindowManager {
             stripIndicator.show(blocks: blocks, viewport: lower...(lower + 1), on: screen) { [weak self, weak strip] index in
                 guard let self, let strip else { return }
                 self.indicatorStrip = strip
+                self.beginAnimatedLayout()
                 self.focusColumn(index, in: strip)
                 self.indicatorStrip = nil
+                self.endAnimatedLayout()
             }
         }
     }
@@ -408,14 +429,57 @@ final class WindowManager {
     private func apply(_ frame: CGRect, to window: ManagedWindow) {
         window.isParked = false
         if let last = window.appliedFrame, last.integral == frame.integral { return }
-        window.element.setFrame(frame)
+        let from = animator.currentFrame(of: window.id) ?? window.appliedFrame
+        if animateLayout, settings.animateWindows, let from, useSlide, let screen = layoutScreen {
+            pendingMoves.append((SlideTransition.Move(window: window, from: from, to: frame), screen))
+        } else if animateLayout, settings.animateWindows, let from, abs(from.minY - frame.minY) < 1,
+                  isVisible(from) || isVisible(frame) {
+            // Fallback without Screen Recording: move the real windows, but only
+            // for purely horizontal moves (never up from a bottom-corner park).
+            animator.animate(window, from: from, to: frame)
+        } else {
+            // Off-screen to off-screen moves are invisible: jump, don't spend frames.
+            animator.cancel(window.id)
+            window.element.setFrame(frame)
+        }
         window.appliedFrame = frame
+    }
+
+    private func isVisible(_ frame: CGRect) -> Bool {
+        NSScreen.screens.contains { $0.axFrame.insetBy(dx: peek + 1, dy: 0).intersects(frame) }
+    }
+
+    private func beginAnimatedLayout() {
+        animateLayout = true
+        useSlide = settings.animateWindows && SlideTransition.isAvailable
+    }
+
+    /// Plays the moves collected during the command as one slide.
+    private func endAnimatedLayout() {
+        animateLayout = false
+        let moves = pendingMoves
+        pendingMoves.removeAll()
+        guard let screen = moves.first?.screen else { return }
+        // A slide covers one display; anything elsewhere just jumps.
+        let here = moves.filter { $0.screen == screen }.map(\.move)
+        moves.filter { $0.screen != screen }.forEach { $0.move.window.element.setFrame($0.move.to) }
+        slide.run(here, on: screen)
+        if slide.isRunning {
+            focusBorder.hide()
+            dimOverlays.hideAll()
+            tabBars.hideAll()
+        }
     }
 
     // MARK: - Decorations (focus border, dimming, tab bars)
 
-    private func updateDecorations() {
-        let focusedID = WindowFocus.focusedWindow()?.windowID
+    /// `refreshFocus: false` is the cheap per-frame path used while windows
+    /// animate: no AX queries, overlays just follow the in-flight frames.
+    private func updateDecorations(refreshFocus: Bool = true) {
+        // Overlays would show through the slide; they come back when it lands.
+        guard !slide.isRunning else { return }
+        let focusedID = refreshFocus ? (focusOverride ?? WindowFocus.focusedWindow()?.windowID) : lastFocusedID
+        lastFocusedID = focusedID
         var focusedFrame: CGRect?
         var inactive: [(id: CGWindowID, frame: CGRect)] = []
         var bars: [(column: Column, frame: CGRect)] = []
@@ -423,11 +487,11 @@ final class WindowManager {
         for strip in strips.values {
             for column in strip.columns {
                 for window in column.windows where !window.isParked {
-                    guard let frame = window.appliedFrame else { continue }
+                    guard let frame = animator.currentFrame(of: window.id) ?? window.appliedFrame else { continue }
                     if window.id == focusedID { focusedFrame = frame } else { inactive.append((window.id, frame)) }
                 }
                 if column.isTabbed, column.windows.count > 1, let active = column.active,
-                   !active.isParked, let frame = active.appliedFrame {
+                   !active.isParked, let frame = animator.currentFrame(of: active.id) ?? active.appliedFrame {
                     bars.append((column, CGRect(x: frame.minX, y: frame.minY - TabBars.height - 4,
                                                 width: frame.width, height: TabBars.height)))
                 }
@@ -444,7 +508,7 @@ final class WindowManager {
         } else {
             dimOverlays.hideAll()
         }
-        tabBars.update(bars: bars) { [weak self] column, index in
+        tabBars.update(bars: bars, refreshTitles: refreshFocus) { [weak self] column, index in
             column.activeIndex = index
             self?.focusActive(of: column)
         }
@@ -454,6 +518,7 @@ final class WindowManager {
 
     private func focusActive(of column: Column) {
         guard let window = column.active else { return }
+        focusOverride = window.id
         if let strip = strip(containing: window.id), let loc = strip.locate(window.id) {
             strip.focusedIndex = loc.column
             layout(strip)
@@ -462,7 +527,11 @@ final class WindowManager {
         if settings.mouseFollowsFocus, let f = window.appliedFrame {
             WindowFocus.warpMouse(toAX: CGPoint(x: f.midX, y: f.midY))
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.updateDecorations() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self else { return }
+            if self.focusOverride == window.id { self.focusOverride = nil }
+            self.updateDecorations()
+        }
     }
 
     private func focusColumn(_ index: Int, in strip: Strip) {
@@ -484,7 +553,8 @@ final class WindowManager {
         }
         let column = strip.focusedColumn
         indicatorStrip = strip
-        defer { indicatorStrip = nil }
+        beginAnimatedLayout()
+        defer { indicatorStrip = nil; endAnimatedLayout() }
 
         switch action {
         case .focusLeft: focusColumn(strip.focusedIndex - 1, in: strip)

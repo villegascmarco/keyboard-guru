@@ -1,6 +1,6 @@
 import AppKit
 
-private func makeOverlayPanel(level: NSWindow.Level, clickThrough: Bool) -> NSPanel {
+func makeOverlayPanel(level: NSWindow.Level, clickThrough: Bool) -> NSPanel {
     let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered, defer: false)
     panel.isOpaque = false
@@ -88,7 +88,8 @@ final class TabBars {
     private var panels: [ObjectIdentifier: NSPanel] = [:]
 
     /// `onSelect(column, index)` is called when a tab is clicked.
-    func update(bars: [(column: Column, frame: CGRect)], onSelect: @escaping (Column, Int) -> Void) {
+    func update(bars: [(column: Column, frame: CGRect)], refreshTitles: Bool = true,
+                onSelect: @escaping (Column, Int) -> Void) {
         let wanted = Set(bars.map { ObjectIdentifier($0.column) })
         for (key, panel) in panels where !wanted.contains(key) {
             panel.orderOut(nil)
@@ -103,11 +104,13 @@ final class TabBars {
                 return p
             }()
             let view = panel.contentView as! TabBarView
+            panel.setFrame(Geometry.cocoaRect(fromAX: bar.frame), display: true)
+            // Titles are AX calls; skip them on per-frame animation updates.
+            guard refreshTitles || view.titles.isEmpty else { continue }
             view.titles = bar.column.windows.map(\.title)
             view.activeIndex = bar.column.activeIndex
             let column = bar.column
             view.onSelect = { index in onSelect(column, index) }
-            panel.setFrame(Geometry.cocoaRect(fromAX: bar.frame), display: true)
             view.needsDisplay = true
             panel.orderFrontRegardless()
         }

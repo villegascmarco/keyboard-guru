@@ -149,6 +149,13 @@ private struct WindowManagerTab: View {
                     Slider(value: $settings.outerGap, in: 0...40, step: 1)
                     Text("\(Int(settings.outerGap)) pt").monospacedDigit().frame(width: 44)
                 }
+                HStack {
+                    Text("Neighbour peek")
+                    Slider(value: $settings.peekFraction, in: 0...0.15, step: 0.01)
+                    Text("\(Int((settings.peekFraction * 100).rounded()))%").monospacedDigit().frame(width: 44)
+                }
+                Text("When windows don't all fit, this much of the window on each side of the focused one stays visible, with its app icon, so you can see what Focus left / right will switch to. 0% turns it off.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Centre focused column", selection: $settings.centerMode) {
                     ForEach(AppSettings.CenterMode.allCases) { Text($0.title).tag($0) }
                 }

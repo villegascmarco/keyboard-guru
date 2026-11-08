@@ -25,6 +25,7 @@ final class WindowManager {
     private let dimOverlays = DimOverlays()
     private let tabBars = TabBars()
     private let stripIndicator = StripIndicator()
+    private let peekCards = PeekCards()
     /// Strip whose map should be shown after the next layout (set while a shortcut runs).
     private var indicatorStrip: Strip?
 
@@ -108,6 +109,7 @@ final class WindowManager {
         dimOverlays.hideAll()
         tabBars.hideAll()
         stripIndicator.hide()
+        peekCards.hideAll()
     }
 
     // MARK: - Strips / displays
@@ -329,7 +331,8 @@ final class WindowManager {
         let result = StripLayout.compute(
             columns: strip.columns.map { StripLayout.ColumnSpec(fraction: $0.widthFraction, isFullWidth: $0.isFullWidth) },
             focusedIndex: strip.focusedIndex, currentScroll: strip.scroll, areaWidth: area.width, gap: gap,
-            centerMode: settings.centerMode, centerRequested: strip.centerRequested)
+            centerMode: settings.centerMode, centerRequested: strip.centerRequested,
+            peek: (area.width * CGFloat(min(max(settings.peekFraction, 0), 0.25))).rounded())
         strip.scroll = result.scroll
         strip.centerRequested = false
         let xs = result.xs, widths = result.widths
@@ -448,6 +451,46 @@ final class WindowManager {
             column.activeIndex = index
             self?.focusActive(of: column)
         }
+        updatePeekCards()
+    }
+
+    /// Fills the free margin on each side of the focused column with a card naming the
+    /// neighbour that Focus left / Focus right would switch to, unless that neighbour is
+    /// already fully on screen.
+    private func updatePeekCards() {
+        guard settings.peekFraction > 0 else { peekCards.hideAll(); return }
+        let gap = CGFloat(settings.gap)
+        var cards: [PeekCards.Card] = []
+        for strip in strips.values {
+            guard let screen = screen(for: strip), let focused = strip.focusedColumn,
+                  let focusedFrame = frame(of: focused) else { continue }
+            let area = workArea(for: screen)
+            for (offset, side) in [(-1, "left"), (1, "right")] {
+                let index = strip.focusedIndex + offset
+                guard strip.columns.indices.contains(index) else { continue }
+                let neighbour = strip.columns[index]
+                let placed = frame(of: neighbour)
+                if let f = placed, f.minX >= area.minX - 1, f.maxX <= area.maxX + 1 { continue }
+                let region = offset < 0
+                    ? CGRect(x: area.minX, y: area.minY, width: focusedFrame.minX - gap - area.minX, height: area.height)
+                    : CGRect(x: focusedFrame.maxX + gap, y: area.minY, width: area.maxX - focusedFrame.maxX - gap, height: area.height)
+                guard region.width >= 16, let window = neighbour.active else { continue }
+                cards.append(PeekCards.Card(key: "\(strip.displayID)-\(side)", frame: region, pid: window.pid,
+                                            title: window.title, compact: placed != nil) { [weak self, weak strip, weak neighbour] in
+                    guard let self, let strip, let neighbour,
+                          let i = strip.columns.firstIndex(where: { $0 === neighbour }) else { return }
+                    self.focusColumn(i, in: strip)
+                })
+            }
+        }
+        peekCards.update(cards: cards)
+    }
+
+    /// On-screen frame of a column (union of its placed windows), nil if parked.
+    private func frame(of column: Column) -> CGRect? {
+        let frames = column.windows.filter { !$0.isParked }.compactMap(\.appliedFrame)
+        guard let first = frames.first else { return nil }
+        return frames.dropFirst().reduce(first) { $0.union($1) }
     }
 
     // MARK: - Focus helpers

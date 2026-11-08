@@ -30,30 +30,44 @@ enum StripLayout {
         return max(100, ((areaWidth + gap) * f - gap).rounded())
     }
 
+    /// - peek: when the strip overflows the screen, how much (points) of each neighbouring
+    ///   column must stay visible beside the focused one, so you can see what Focus left /
+    ///   Focus right would land on. Columns are capped so they leave room for that peek
+    ///   (plus a gap) on both sides. Strips that fit on screen are unaffected.
     static func compute(columns: [ColumnSpec], focusedIndex: Int, currentScroll: CGFloat,
                         areaWidth: CGFloat, gap: CGFloat, centerMode: AppSettings.CenterMode,
-                        centerRequested: Bool) -> Result {
+                        centerRequested: Bool, peek: CGFloat = 0) -> Result {
+        guard !columns.isEmpty else { return Result(xs: [], widths: [], total: 0, scroll: 0) }
+        var widths = columns.map {
+            columnWidth(fraction: $0.fraction, isFullWidth: $0.isFullWidth, areaWidth: areaWidth, gap: gap)
+        }
+        let uncappedTotal = widths.reduce(0, +) + gap * CGFloat(widths.count - 1)
+        let peeking = peek > 0 && columns.count > 1 && uncappedTotal > areaWidth + 0.5
+        let inset = peeking ? peek + gap : 0
+        if peeking {
+            let cap = max(100, (areaWidth - 2 * inset).rounded())
+            widths = widths.map { min($0, cap) }
+        }
         var xs: [CGFloat] = []
-        var widths: [CGFloat] = []
         var x: CGFloat = 0
-        for column in columns {
-            let w = columnWidth(fraction: column.fraction, isFullWidth: column.isFullWidth, areaWidth: areaWidth, gap: gap)
+        for w in widths {
             xs.append(x)
-            widths.append(w)
             x += w + gap
         }
         let total = max(0, x - gap)
-        guard !columns.isEmpty else { return Result(xs: [], widths: [], total: 0, scroll: 0) }
 
         let fi = min(max(focusedIndex, 0), columns.count - 1)
         let fx = xs[fi], fw = widths[fi]
+        // Room to keep free for a neighbour's peek; none at the ends of the strip.
+        let leftInset = fi > 0 ? inset : 0
+        let rightInset = fi < columns.count - 1 ? inset : 0
         let centered = fx + fw / 2 - areaWidth / 2
         var scroll = currentScroll
         if centerRequested || centerMode == .always || (centerMode == .onOverflow && total > areaWidth) {
             scroll = centered
         } else {
-            if fx < scroll { scroll = fx }
-            if fx + fw > scroll + areaWidth { scroll = fx + fw - areaWidth }
+            if fx - leftInset < scroll { scroll = fx - leftInset }
+            if fx + fw + rightInset > scroll + areaWidth { scroll = fx + fw + rightInset - areaWidth }
         }
         if centerMode == .never || total <= areaWidth {
             scroll = min(max(scroll, 0), max(0, total - areaWidth))

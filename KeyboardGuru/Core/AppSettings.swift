@@ -57,6 +57,9 @@ final class AppSettings: ObservableObject {
     @Published var defaultWidth: Double { didSet { defaults.set(defaultWidth, forKey: Keys.defaultWidth) } }
     @Published var gap: Double { didSet { defaults.set(gap, forKey: Keys.gap) } }
     @Published var outerGap: Double { didSet { defaults.set(outerGap, forKey: Keys.outerGap) } }
+    /// Fraction of the screen width per side that neighbouring windows keep visible
+    /// when the strip overflows. 0 disables peeking.
+    @Published var peekFraction: Double { didSet { defaults.set(peekFraction, forKey: Keys.peekFraction) } }
     @Published var centerMode: CenterMode { didSet { defaults.set(centerMode.rawValue, forKey: Keys.centerMode) } }
     @Published var focusBorder: Bool { didSet { defaults.set(focusBorder, forKey: Keys.focusBorder) } }
     @Published var focusBorderWidth: Double { didSet { defaults.set(focusBorderWidth, forKey: Keys.focusBorderWidth) } }
@@ -91,6 +94,7 @@ final class AppSettings: ObservableObject {
         static let gap = "gap"
         static let outerGap = "outerGap"
         static let centerMode = "centerMode"
+        static let peekFraction = "peekFraction"
         static let focusBorder = "focusBorder"
         static let focusBorderWidth = "focusBorderWidth"
         static let dimInactive = "dimInactive"
@@ -116,6 +120,7 @@ final class AppSettings: ObservableObject {
             Keys.gap: 10.0,
             Keys.outerGap: 10.0,
             Keys.centerMode: CenterMode.never.rawValue,
+            Keys.peekFraction: 0.05,
             Keys.focusBorder: false,
             Keys.focusBorderWidth: 4.0,
             Keys.dimInactive: false,
@@ -134,6 +139,7 @@ final class AppSettings: ObservableObject {
         defaultWidth = d.double(forKey: Keys.defaultWidth)
         gap = d.double(forKey: Keys.gap)
         outerGap = d.double(forKey: Keys.outerGap)
+        peekFraction = d.double(forKey: Keys.peekFraction)
         centerMode = CenterMode(rawValue: d.string(forKey: Keys.centerMode) ?? "") ?? .never
         focusBorder = d.bool(forKey: Keys.focusBorder)
         focusBorderWidth = d.double(forKey: Keys.focusBorderWidth)

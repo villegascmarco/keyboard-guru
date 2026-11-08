@@ -258,3 +258,115 @@ final class StripIndicator {
         }
     }
 }
+
+// MARK: - Peek cards
+
+/// Translucent "ghost" cards filling the free margin beside the focused column. Each
+/// shows the app icon, name and window title of the neighbour that Focus left /
+/// Focus right would switch to. Overlays are used rather than letting the real window
+/// hang off the screen edge, because with another display on that side the window
+/// would appear on the other monitor and has to be parked out of sight.
+final class PeekCards {
+    struct Card {
+        let key: String
+        /// Region to fill, AX coordinates.
+        let frame: CGRect
+        let pid: pid_t
+        let title: String
+        /// The real window is partly on screen: draw a small badge instead of filling `frame`.
+        let compact: Bool
+        let onSelect: () -> Void
+    }
+
+    private var panels: [String: (panel: NSPanel, view: CardView)] = [:]
+
+    func update(cards: [Card]) {
+        let wanted = Set(cards.map(\.key))
+        for (key, entry) in panels where !wanted.contains(key) {
+            entry.panel.orderOut(nil)
+            panels[key] = nil
+        }
+        for card in cards {
+            let entry = panels[card.key] ?? {
+                let p = makeOverlayPanel(level: .floating, clickThrough: false)
+                let v = CardView()
+                p.contentView = v
+                let e = (panel: p, view: v)
+                panels[card.key] = e
+                return e
+            }()
+            let app = NSRunningApplication(processIdentifier: card.pid)
+            entry.view.icon = app?.icon
+            entry.view.name = app?.localizedName ?? ""
+            entry.view.title = card.title == entry.view.name ? "" : card.title
+            entry.view.onSelect = card.onSelect
+            var frame = card.frame
+            if card.compact {
+                let size = CGSize(width: min(card.frame.width - 8, 180), height: min(card.frame.height, 150))
+                frame = CGRect(x: card.frame.midX - size.width / 2, y: card.frame.midY - size.height / 2,
+                               width: size.width, height: size.height)
+            }
+            entry.panel.setFrame(Geometry.cocoaRect(fromAX: frame), display: false)
+            entry.view.needsDisplay = true
+            entry.panel.orderFrontRegardless()
+        }
+    }
+
+    func hideAll() {
+        panels.values.forEach { $0.panel.orderOut(nil) }
+        panels.removeAll()
+    }
+
+    private final class CardView: NSView {
+        var icon: NSImage?
+        var name = ""
+        var title = ""
+        var onSelect: (() -> Void)?
+
+        override func draw(_ dirtyRect: NSRect) {
+            let bg = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 10, yRadius: 10)
+            NSColor.black.withAlphaComponent(0.55).setFill()
+            bg.fill()
+            bg.lineWidth = 1
+            NSColor.white.withAlphaComponent(0.25).setStroke()
+            bg.stroke()
+
+            let contentWidth = min(bounds.width - 10, 240)
+            guard contentWidth > 10 else { return }
+            let iconSize = min(contentWidth, 64)
+            let style = NSMutableParagraphStyle()
+            style.alignment = .center
+            style.lineBreakMode = .byWordWrapping
+            let nameAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: contentWidth < 90 ? 11 : 14, weight: .semibold),
+                .foregroundColor: NSColor.white, .paragraphStyle: style,
+            ]
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: contentWidth < 90 ? 9 : 11),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.75), .paragraphStyle: style,
+            ]
+            let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .truncatesLastVisibleLine]
+            let nameH = min((name as NSString).boundingRect(with: CGSize(width: contentWidth, height: 60),
+                                                            options: options, attributes: nameAttrs).height, 60)
+            let titleH = title.isEmpty ? 0 : min((title as NSString).boundingRect(
+                with: CGSize(width: contentWidth, height: 70), options: options, attributes: titleAttrs).height, 70)
+            let total = iconSize + 8 + nameH + (titleH > 0 ? 4 + titleH : 0)
+            var y = bounds.midY + total / 2   // top of the block (flipped = false, so go down)
+            let x = bounds.midX - contentWidth / 2
+
+            y -= iconSize
+            icon?.draw(in: CGRect(x: bounds.midX - iconSize / 2, y: y, width: iconSize, height: iconSize))
+            y -= 8 + nameH
+            (name as NSString).draw(with: CGRect(x: x, y: y, width: contentWidth, height: nameH),
+                                    options: options, attributes: nameAttrs)
+            if titleH > 0 {
+                y -= 4 + titleH
+                (title as NSString).draw(with: CGRect(x: x, y: y, width: contentWidth, height: titleH),
+                                         options: options, attributes: titleAttrs)
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) { onSelect?() }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    }
+}

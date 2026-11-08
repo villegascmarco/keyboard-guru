@@ -1,0 +1,103 @@
+import CoreGraphics
+
+/// Pure geometry for the scrolling strip. No AX / AppKit state, so it can be unit tested.
+enum StripLayout {
+    struct ColumnSpec {
+        var fraction: CGFloat
+        var isFullWidth: Bool
+    }
+
+    struct Result {
+        /// Column left offsets within the strip.
+        var xs: [CGFloat]
+        var widths: [CGFloat]
+        /// Total strip width (without trailing gap).
+        var total: CGFloat
+        /// New viewport offset.
+        var scroll: CGFloat
+    }
+
+    enum Side: Equatable { case left, right }
+
+    enum Placement: Equatable {
+        case place
+        case park(Side)
+    }
+
+    static func columnWidth(fraction: CGFloat, isFullWidth: Bool, areaWidth: CGFloat, gap: CGFloat) -> CGFloat {
+        if isFullWidth { return areaWidth }
+        let f = min(max(fraction, 0.05), 1)
+        return max(100, ((areaWidth + gap) * f - gap).rounded())
+    }
+
+    static func compute(columns: [ColumnSpec], focusedIndex: Int, currentScroll: CGFloat,
+                        areaWidth: CGFloat, gap: CGFloat, centerMode: AppSettings.CenterMode,
+                        centerRequested: Bool) -> Result {
+        var xs: [CGFloat] = []
+        var widths: [CGFloat] = []
+        var x: CGFloat = 0
+        for column in columns {
+            let w = columnWidth(fraction: column.fraction, isFullWidth: column.isFullWidth, areaWidth: areaWidth, gap: gap)
+            xs.append(x)
+            widths.append(w)
+            x += w + gap
+        }
+        let total = max(0, x - gap)
+        guard !columns.isEmpty else { return Result(xs: [], widths: [], total: 0, scroll: 0) }
+
+        let fi = min(max(focusedIndex, 0), columns.count - 1)
+        let fx = xs[fi], fw = widths[fi]
+        let centered = fx + fw / 2 - areaWidth / 2
+        var scroll = currentScroll
+        if centerRequested || centerMode == .always || (centerMode == .onOverflow && total > areaWidth) {
+            scroll = centered
+        } else {
+            if fx < scroll { scroll = fx }
+            if fx + fw > scroll + areaWidth { scroll = fx + fw - areaWidth }
+        }
+        if centerMode == .never || total <= areaWidth {
+            scroll = min(max(scroll, 0), max(0, total - areaWidth))
+        }
+        return Result(xs: xs, widths: widths, total: total, scroll: scroll)
+    }
+
+    /// Whether a column rect (AX coordinates) is laid out normally or parked off-screen.
+    /// Partly visible columns stay put, cut off by the screen edge, unless they would
+    /// spill onto a neighbouring display.
+    static func placement(of rect: CGRect, area: CGRect, screenFrame: CGRect, otherScreens: [CGRect]) -> Placement {
+        let fits = rect.minX >= area.minX - 1 && rect.maxX <= area.maxX + 1
+        let spills = otherScreens.contains { $0.intersects(rect) }
+        let partlyVisible = rect.intersects(screenFrame) && !spills
+        if fits || partlyVisible { return .place }
+        return .park(rect.minX < area.minX ? .left : .right)
+    }
+
+    /// Heights for windows stacked in a column; they always add up to `height` (plus gaps).
+    static func stackHeights(weights: [CGFloat], height: CGFloat, gap: CGFloat) -> [CGFloat] {
+        guard !weights.isEmpty else { return [] }
+        let clamped = weights.map { max($0, 0.1) }
+        let totalWeight = clamped.reduce(0, +)
+        let available = height - gap * CGFloat(weights.count - 1)
+        var result: [CGFloat] = []
+        var used: CGFloat = 0
+        for (i, w) in clamped.enumerated() {
+            if i == clamped.count - 1 {
+                result.append(height - used)
+            } else {
+                let h = (available * w / totalWeight).rounded()
+                result.append(h)
+                used += h + gap
+            }
+        }
+        return result
+    }
+
+    /// Next width preset for "Cycle width": the first preset larger than the current
+    /// width, wrapping to the smallest.
+    static func nextWidth(current: CGFloat, isFullWidth: Bool, presets: [CGFloat]) -> CGFloat? {
+        let sorted = presets.filter { $0 > 0 && $0 <= 1 }.sorted()
+        guard !sorted.isEmpty else { return nil }
+        let value = isFullWidth ? 1 : current
+        return sorted.first { $0 > value + 0.01 } ?? sorted[0]
+    }
+}

@@ -1,0 +1,618 @@
+import AppKit
+import ApplicationServices
+import Combine
+
+/// A scrolling, column-based tiling window manager.
+///
+/// Every display owns a horizontal strip of columns. Columns keep their width;
+/// the strip scrolls so the focused column is always fully visible. Columns
+/// that do not fit are parked just off the screen edge, leaving a sliver.
+final class WindowManager {
+    private let settings: AppSettings
+    private(set) var isRunning = false
+
+    private var strips: [CGDirectDisplayID: Strip] = [:]
+    private var floating = Set<CGWindowID>()
+    private var observers: [pid_t: AXObserver] = [:]
+    private var observedWindows = Set<CGWindowID>()
+    private var workspaceTokens: [NSObjectProtocol] = []
+    private var cancellables = Set<AnyCancellable>()
+    private var reconcileTimer: Timer?
+    private var pendingReconcile: DispatchWorkItem?
+    private let ownPID = ProcessInfo.processInfo.processIdentifier
+
+    private let focusBorder = FocusBorder()
+    private let dimOverlays = DimOverlays()
+    private let tabBars = TabBars()
+    private let stripIndicator = StripIndicator()
+    /// Strip whose map should be shown after the next layout (set while a shortcut runs).
+    private var indicatorStrip: Strip?
+
+    /// Width of the part of a parked window that stays visible.
+    private let peek: CGFloat = 8
+
+    init(settings: AppSettings) {
+        self.settings = settings
+    }
+
+    // MARK: - Lifecycle
+
+    func start() {
+        guard !isRunning else { return }
+        guard AX.isTrusted else { AX.promptIfNeeded(); return }
+        isRunning = true
+        rebuildStrips()
+        reconcile(initial: true)
+
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification,
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.didHideApplicationNotification,
+        ]
+        for name in names {
+            workspaceTokens.append(nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleReconcile(after: 0.25)
+            })
+        }
+        workspaceTokens.append(nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.focusDidChange()
+        })
+        workspaceTokens.append(NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.rebuildStrips()
+            self?.layoutAll()
+        })
+
+        reconcileTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.reconcile()
+        }
+
+        // Re-layout when sizing options change.
+        settings.objectWillChange
+            .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
+            .sink { [weak self] in self?.layoutAll() }
+            .store(in: &cancellables)
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        isRunning = false
+        reconcileTimer?.invalidate()
+        reconcileTimer = nil
+        workspaceTokens.forEach {
+            NSWorkspace.shared.notificationCenter.removeObserver($0)
+            NotificationCenter.default.removeObserver($0)
+        }
+        workspaceTokens.removeAll()
+        cancellables.removeAll()
+        for observer in observers.values {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observers.removeAll()
+        observedWindows.removeAll()
+
+        // Bring every parked window back on screen.
+        for strip in strips.values {
+            guard let screen = screen(for: strip) else { continue }
+            let area = screen.axVisibleFrame
+            for window in strip.allWindows where window.isParked {
+                let size = window.appliedFrame?.size ?? CGSize(width: area.width / 2, height: area.height)
+                window.element.setFrame(CGRect(x: area.midX - size.width / 2, y: area.minY,
+                                               width: min(size.width, area.width), height: size.height))
+            }
+        }
+        strips.removeAll()
+        focusBorder.hide()
+        dimOverlays.hideAll()
+        tabBars.hideAll()
+        stripIndicator.hide()
+    }
+
+    // MARK: - Strips / displays
+
+    private func rebuildStrips() {
+        let ids = Set(NSScreen.screens.map(\.displayID))
+        var orphans: [Column] = []
+        for (id, strip) in strips where !ids.contains(id) {
+            orphans.append(contentsOf: strip.columns)
+            strips[id] = nil
+        }
+        for id in ids where strips[id] == nil {
+            strips[id] = Strip(displayID: id)
+        }
+        if !orphans.isEmpty, let main = NSScreen.screens.first, let strip = strips[main.displayID] {
+            strip.columns.append(contentsOf: orphans)
+        }
+    }
+
+    private func screen(for strip: Strip) -> NSScreen? {
+        NSScreen.screens.first { $0.displayID == strip.displayID }
+    }
+
+    private func strip(containing id: CGWindowID) -> Strip? {
+        strips.values.first { $0.locate(id) != nil }
+    }
+
+    /// The strip the user is working in: the one holding the focused window,
+    /// otherwise the one under the mouse.
+    private var currentStrip: Strip? {
+        if let id = WindowFocus.focusedWindow()?.windowID, let strip = strip(containing: id) {
+            return strip
+        }
+        if let screen = NSScreen.withMouse { return strips[screen.displayID] }
+        return strips.values.first
+    }
+
+    // MARK: - Discovering windows
+
+    private struct Candidate {
+        let id: CGWindowID
+        let element: AXUIElement
+        let pid: pid_t
+        let frame: CGRect
+    }
+
+    private func currentCandidates() -> [Candidate] {
+        var result: [Candidate] = []
+        let floatingApps = Set(settings.floatingBundleIDs)
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular, app.processIdentifier != ownPID, !app.isHidden else { continue }
+            if let bundle = app.bundleIdentifier, floatingApps.contains(bundle) { continue }
+            let pid = app.processIdentifier
+            ensureObserver(pid)
+            let windows: [AXUIElement] = AX.app(pid).attribute(kAXWindowsAttribute) ?? []
+            for window in windows {
+                let values = window.attributes([kAXSubroleAttribute, kAXMinimizedAttribute, "AXFullScreen",
+                                                kAXPositionAttribute, kAXSizeAttribute])
+                guard (values[0] as? String) == kAXStandardWindowSubrole,
+                      (values[1] as? Bool) != true,
+                      (values[2] as? Bool) != true,
+                      let id = window.windowID, !floating.contains(id) else { continue }
+                var settable: DarwinBoolean = false
+                AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &settable)
+                guard settable.boolValue else { continue } // fixed-size windows float
+                var frame = CGRect.zero
+                if let pv = values[3], CFGetTypeID(pv as CFTypeRef) == AXValueGetTypeID(),
+                   let sv = values[4], CFGetTypeID(sv as CFTypeRef) == AXValueGetTypeID(),
+                   let p = (pv as! AXValue).cgPoint, let s = (sv as! AXValue).cgSize {
+                    frame = CGRect(origin: p, size: s)
+                }
+                guard frame.width >= 100, frame.height >= 60 else { continue }
+                result.append(Candidate(id: id, element: window, pid: pid, frame: frame))
+            }
+        }
+        return result
+    }
+
+    func scheduleReconcile(after delay: TimeInterval = 0.05) {
+        pendingReconcile?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.reconcile() }
+        pendingReconcile = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Syncs the model with the windows that actually exist.
+    private func reconcile(initial: Bool = false) {
+        guard isRunning else { return }
+        let candidates = currentCandidates()
+        let liveIDs = Set(candidates.map(\.id))
+        var changed = false
+
+        // Remove windows that closed, minimised, went fullscreen or left this Space.
+        for strip in strips.values {
+            for window in strip.allWindows where !liveIDs.contains(window.id) {
+                strip.remove(window.id)
+                observedWindows.remove(window.id)
+                changed = true
+            }
+        }
+
+        let known = Set(strips.values.flatMap { $0.allWindows.map(\.id) })
+        var newOnes = candidates.filter { !known.contains($0.id) }
+        if initial {
+            newOnes.sort { $0.frame.minX < $1.frame.minX }
+        }
+        let focusedID = WindowFocus.focusedWindow()?.windowID
+        let focusStrip = focusedID.flatMap { strip(containing: $0) }
+
+        for c in newOnes {
+            let window = ManagedWindow(id: c.id, element: c.element, pid: c.pid)
+            observeWindow(window)
+            let target: Strip?
+            if initial {
+                target = NSScreen.screen(containingAX: c.frame).flatMap { strips[$0.displayID] }
+            } else {
+                // New windows open beside the focused one.
+                target = focusStrip ?? NSScreen.screen(containingAX: c.frame).flatMap { strips[$0.displayID] }
+            }
+            guard let strip = target ?? strips.values.first else { continue }
+            let column = Column(window: window, width: CGFloat(settings.defaultWidth))
+            strip.addNewWindow(column, isFocusedWindow: c.id == focusedID, initial: initial)
+            changed = true
+        }
+
+        if initial, let id = focusedID, let strip = strip(containing: id), let loc = strip.locate(id) {
+            strip.focusedIndex = loc.column
+        }
+        if changed || initial {
+            layoutAll()
+        }
+    }
+
+    // MARK: - AX observers
+
+    private func ensureObserver(_ pid: pid_t) {
+        guard observers[pid] == nil else { return }
+        var observer: AXObserver?
+        let callback: AXObserverCallback = { _, _, notification, refcon in
+            guard let refcon else { return }
+            let wm = Unmanaged<WindowManager>.fromOpaque(refcon).takeUnretainedValue()
+            wm.handle(notification as String)
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let app = AX.app(pid)
+        for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification,
+                  kAXWindowDeminiaturizedNotification, kAXApplicationShownNotification,
+                  kAXApplicationHiddenNotification] {
+            AXObserverAddNotification(observer, app, n as CFString, refcon)
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        observers[pid] = observer
+    }
+
+    private func observeWindow(_ window: ManagedWindow) {
+        guard let observer = observers[window.pid], !observedWindows.contains(window.id) else { return }
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        for n in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
+            AXObserverAddNotification(observer, window.element, n as CFString, refcon)
+        }
+        observedWindows.insert(window.id)
+    }
+
+    private func handle(_ notification: String) {
+        switch notification {
+        case kAXFocusedWindowChangedNotification:
+            focusDidChange()
+        case kAXWindowCreatedNotification:
+            // Give the app a moment to finish setting the window up.
+            scheduleReconcile(after: 0.15)
+        default:
+            scheduleReconcile()
+        }
+    }
+
+    /// Called when the user focuses a window by any means (click, ⌘-Tab…).
+    private func focusDidChange() {
+        guard isRunning else { return }
+        guard let id = WindowFocus.focusedWindow()?.windowID else {
+            updateDecorations()
+            return
+        }
+        guard let strip = strip(containing: id), let loc = strip.locate(id) else {
+            // Might be a brand new window.
+            scheduleReconcile()
+            updateDecorations()
+            return
+        }
+        if strip.focusedIndex != loc.column || strip.columns[loc.column].activeIndex != loc.row {
+            strip.focusedIndex = loc.column
+            strip.columns[loc.column].activeIndex = loc.row
+            layout(strip)
+        } else {
+            updateDecorations()
+        }
+    }
+
+    // MARK: - Layout
+
+    func layoutAll() {
+        guard isRunning else { return }
+        strips.values.forEach { layout($0, decorate: false) }
+        updateDecorations()
+    }
+
+    private func workArea(for screen: NSScreen) -> CGRect {
+        let outer = CGFloat(settings.outerGap)
+        return screen.axVisibleFrame.insetBy(dx: outer, dy: outer)
+    }
+
+    private func layout(_ strip: Strip, decorate: Bool = true) {
+        guard let screen = screen(for: strip) else { return }
+        strip.clampFocus()
+        let area = workArea(for: screen)
+        let gap = CGFloat(settings.gap)
+
+        // Column widths, offsets and scroll (pure math, see StripLayout).
+        let result = StripLayout.compute(
+            columns: strip.columns.map { StripLayout.ColumnSpec(fraction: $0.widthFraction, isFullWidth: $0.isFullWidth) },
+            focusedIndex: strip.focusedIndex, currentScroll: strip.scroll, areaWidth: area.width, gap: gap,
+            centerMode: settings.centerMode, centerRequested: strip.centerRequested)
+        strip.scroll = result.scroll
+        strip.centerRequested = false
+        let xs = result.xs, widths = result.widths
+        let otherScreens = NSScreen.screens.filter { $0 != screen }.map(\.axFrame)
+
+        for (i, column) in strip.columns.enumerated() {
+            let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
+            switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens) {
+            case .place:
+                place(column, in: rect, screen: screen)
+            case .park(let side):
+                column.windows.forEach { park($0, side: side, screen: screen, height: area.height, y: area.minY) }
+            }
+        }
+        if decorate { updateDecorations() }
+
+        if strip === indicatorStrip, area.width > 0 {
+            let blocks = strip.columns.enumerated().map { i, column in
+                StripIndicator.Block(start: xs[i] / area.width, width: widths[i] / area.width,
+                                     rows: column.isTabbed ? 1 : column.windows.count,
+                                     focused: i == strip.focusedIndex)
+            }
+            let lower = strip.scroll / area.width
+            stripIndicator.show(blocks: blocks, viewport: lower...(lower + 1), on: screen) { [weak self, weak strip] index in
+                guard let self, let strip else { return }
+                self.indicatorStrip = strip
+                self.focusColumn(index, in: strip)
+                self.indicatorStrip = nil
+            }
+        }
+    }
+
+    private func place(_ column: Column, in rect: CGRect, screen: NSScreen) {
+        column.clampActive()
+        if column.isTabbed && column.windows.count > 1 {
+            let tabH = TabBars.height + 4
+            for (i, window) in column.windows.enumerated() {
+                if i == column.activeIndex {
+                    apply(CGRect(x: rect.minX, y: rect.minY + tabH, width: rect.width, height: rect.height - tabH), to: window)
+                } else {
+                    park(window, side: .right, screen: screen, height: rect.height - tabH, y: rect.minY + tabH)
+                }
+            }
+            return
+        }
+        let gap = CGFloat(settings.gap)
+        let heights = StripLayout.stackHeights(weights: column.windows.map(\.heightWeight), height: rect.height, gap: gap)
+        var y = rect.minY
+        for (window, h) in zip(column.windows, heights) {
+            apply(CGRect(x: rect.minX, y: y, width: rect.width, height: h), to: window)
+            y += h + gap
+        }
+    }
+
+    private typealias Side = StripLayout.Side
+
+    /// Moves a window off-screen leaving a thin sliver at the edge. If another
+    /// display sits on that side, the window is tucked into a corner instead.
+    private func park(_ window: ManagedWindow, side: Side, screen: NSScreen, height: CGFloat, y: CGFloat) {
+        let sf = screen.axFrame
+        let size = CGSize(width: window.appliedFrame?.width ?? sf.width / 2, height: height)
+        let others = NSScreen.screens.filter { $0 != screen }.map(\.axFrame)
+        let options: [CGPoint] = side == .left
+            ? [CGPoint(x: sf.minX - size.width + peek, y: y), CGPoint(x: sf.maxX - peek, y: y),
+               CGPoint(x: sf.maxX - 1, y: sf.maxY - 1), CGPoint(x: sf.minX - size.width + 1, y: sf.maxY - 1)]
+            : [CGPoint(x: sf.maxX - peek, y: y), CGPoint(x: sf.minX - size.width + peek, y: y),
+               CGPoint(x: sf.maxX - 1, y: sf.maxY - 1), CGPoint(x: sf.minX - size.width + 1, y: sf.maxY - 1)]
+        let origin = options.first { p in
+            let r = CGRect(origin: p, size: size)
+            return !others.contains { $0.intersects(r) }
+        } ?? options[0]
+        apply(CGRect(origin: origin, size: size), to: window)
+        window.isParked = true
+    }
+
+    private func apply(_ frame: CGRect, to window: ManagedWindow) {
+        window.isParked = false
+        if let last = window.appliedFrame, last.integral == frame.integral { return }
+        window.element.setFrame(frame)
+        window.appliedFrame = frame
+    }
+
+    // MARK: - Decorations (focus border, dimming, tab bars)
+
+    private func updateDecorations() {
+        let focusedID = WindowFocus.focusedWindow()?.windowID
+        var focusedFrame: CGRect?
+        var inactive: [(id: CGWindowID, frame: CGRect)] = []
+        var bars: [(column: Column, frame: CGRect)] = []
+
+        for strip in strips.values {
+            for column in strip.columns {
+                for window in column.windows where !window.isParked {
+                    guard let frame = window.appliedFrame else { continue }
+                    if window.id == focusedID { focusedFrame = frame } else { inactive.append((window.id, frame)) }
+                }
+                if column.isTabbed, column.windows.count > 1, let active = column.active,
+                   !active.isParked, let frame = active.appliedFrame {
+                    bars.append((column, CGRect(x: frame.minX, y: frame.minY - TabBars.height - 4,
+                                                width: frame.width, height: TabBars.height)))
+                }
+            }
+        }
+
+        if settings.focusBorder, let frame = focusedFrame {
+            focusBorder.show(aroundAX: frame, width: CGFloat(settings.focusBorderWidth))
+        } else {
+            focusBorder.hide()
+        }
+        if settings.dimInactive {
+            dimOverlays.update(windows: inactive)
+        } else {
+            dimOverlays.hideAll()
+        }
+        tabBars.update(bars: bars) { [weak self] column, index in
+            column.activeIndex = index
+            self?.focusActive(of: column)
+        }
+    }
+
+    // MARK: - Focus helpers
+
+    private func focusActive(of column: Column) {
+        guard let window = column.active else { return }
+        if let strip = strip(containing: window.id), let loc = strip.locate(window.id) {
+            strip.focusedIndex = loc.column
+            layout(strip)
+        }
+        WindowFocus.focus(window.element, pid: window.pid)
+        if settings.mouseFollowsFocus, let f = window.appliedFrame {
+            WindowFocus.warpMouse(toAX: CGPoint(x: f.midX, y: f.midY))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.updateDecorations() }
+    }
+
+    private func focusColumn(_ index: Int, in strip: Strip) {
+        guard !strip.columns.isEmpty else { return }
+        strip.focusedIndex = min(max(index, 0), strip.columns.count - 1)
+        if let column = strip.focusedColumn { focusActive(of: column) }
+    }
+
+    // MARK: - Commands
+
+    func perform(_ action: Action) {
+        guard isRunning else { return }
+        // Make sure the model reflects reality before acting on it.
+        reconcile()
+        guard let strip = currentStrip else { return }
+        if let id = WindowFocus.focusedWindow()?.windowID, let loc = strip.locate(id) {
+            strip.focusedIndex = loc.column
+            strip.columns[loc.column].activeIndex = loc.row
+        }
+        let column = strip.focusedColumn
+        indicatorStrip = strip
+        defer { indicatorStrip = nil }
+
+        switch action {
+        case .focusLeft: focusColumn(strip.focusedIndex - 1, in: strip)
+        case .focusRight: focusColumn(strip.focusedIndex + 1, in: strip)
+        case .focusFirst: focusColumn(0, in: strip)
+        case .focusLast: focusColumn(strip.columns.count - 1, in: strip)
+        case .focusUp, .focusDown:
+            guard let column, column.windows.count > 1 else { return }
+            column.activeIndex = min(max(column.activeIndex + (action == .focusUp ? -1 : 1), 0), column.windows.count - 1)
+            focusActive(of: column)
+
+        case .moveLeft, .moveRight:
+            let to = strip.focusedIndex + (action == .moveLeft ? -1 : 1)
+            guard strip.columns.indices.contains(to) else { return }
+            strip.columns.swapAt(strip.focusedIndex, to)
+            strip.focusedIndex = to
+            layout(strip)
+
+        case .moveUp, .moveDown:
+            guard let column, column.windows.count > 1 else { return }
+            let to = column.activeIndex + (action == .moveUp ? -1 : 1)
+            guard column.windows.indices.contains(to) else { return }
+            column.windows.swapAt(column.activeIndex, to)
+            column.activeIndex = to
+            layout(strip)
+
+        case .sendToNextDisplay:
+            sendToNextDisplay(from: strip)
+
+        case .cycleWidth:
+            guard let column,
+                  let next = StripLayout.nextWidth(current: column.widthFraction, isFullWidth: column.isFullWidth,
+                                                   presets: settings.widthPresets.map { CGFloat($0) }) else { return }
+            column.widthFraction = next
+            column.isFullWidth = false
+            layout(strip)
+
+        case .fullWidth:
+            column?.isFullWidth.toggle()
+            layout(strip)
+
+        case .center:
+            strip.centerRequested = true
+            layout(strip)
+
+        case .wider, .narrower:
+            guard let column else { return }
+            column.isFullWidth = false
+            column.widthFraction = min(max(column.widthFraction + (action == .wider ? 0.1 : -0.1), 0.1), 1)
+            layout(strip)
+
+        case .taller, .shorter:
+            guard let window = column?.active else { return }
+            window.heightWeight = min(max(window.heightWeight * (action == .taller ? 1.25 : 0.8), 0.2), 5)
+            layout(strip)
+
+        case .equalizeHeights:
+            column?.windows.forEach { $0.heightWeight = 1 }
+            layout(strip)
+
+        case .stackIntoLeft, .stackIntoRight:
+            guard let column, let window = column.active else { return }
+            let targetIndex = strip.focusedIndex + (action == .stackIntoLeft ? -1 : 1)
+            guard strip.columns.indices.contains(targetIndex) else { return }
+            let target = strip.columns[targetIndex]
+            strip.remove(window.id)
+            target.windows.append(window)
+            target.activeIndex = target.windows.count - 1
+            strip.focusedIndex = strip.columns.firstIndex { $0 === target } ?? 0
+            layout(strip)
+            focusActive(of: target)
+
+        case .popOutLeft, .popOutRight:
+            guard let column, column.windows.count > 1, let window = column.active else { return }
+            let columnIndex = strip.focusedIndex
+            strip.remove(window.id)
+            let newColumn = Column(window: window, width: column.widthFraction)
+            let insertAt = action == .popOutRight ? columnIndex + 1 : columnIndex
+            strip.columns.insert(newColumn, at: min(insertAt, strip.columns.count))
+            strip.focusedIndex = strip.columns.firstIndex { $0 === newColumn } ?? 0
+            layout(strip)
+            focusActive(of: newColumn)
+
+        case .toggleTabbed:
+            column?.isTabbed.toggle()
+            layout(strip)
+
+        case .toggleFloat:
+            toggleFloat()
+
+        default:
+            break
+        }
+    }
+
+    private func toggleFloat() {
+        guard let element = WindowFocus.focusedWindow(), let id = element.windowID else { return }
+        if floating.remove(id) != nil {
+            scheduleReconcile()
+            return
+        }
+        floating.insert(id)
+        if let strip = strip(containing: id), let window = strip.remove(id), let screen = screen(for: strip) {
+            observedWindows.remove(id)
+            // Float it centred at a comfortable size.
+            let area = screen.axVisibleFrame
+            let size = CGSize(width: area.width * 0.6, height: area.height * 0.7)
+            window.element.setFrame(CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2,
+                                           width: size.width, height: size.height))
+            layout(strip)
+        }
+    }
+
+    private func sendToNextDisplay(from strip: Strip) {
+        let screens = NSScreen.ordered
+        guard screens.count > 1, let screen = screen(for: strip),
+              let index = screens.firstIndex(of: screen),
+              let column = strip.focusedColumn, let window = column.active else { return }
+        let targetScreen = screens[(index + 1) % screens.count]
+        guard let target = strips[targetScreen.displayID] else { return }
+        let width = column.widthFraction
+        strip.remove(window.id)
+        let newColumn = Column(window: window, width: width)
+        target.columns.insert(newColumn, at: min(target.focusedIndex + 1, target.columns.count))
+        target.focusedIndex = target.columns.firstIndex { $0 === newColumn } ?? 0
+        window.appliedFrame = nil
+        layout(strip)
+        layout(target)
+        focusActive(of: newColumn)
+    }
+}

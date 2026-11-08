@@ -1,0 +1,240 @@
+import SwiftUI
+
+final class SettingsWindowController {
+    static let shared = SettingsWindowController()
+    private var window: NSWindow?
+
+    func show() {
+        if window == nil {
+            let hosting = NSHostingController(rootView: SettingsView(controller: .shared, settings: .shared))
+            let w = NSWindow(contentViewController: hosting)
+            w.title = "Keyboard Guru Settings"
+            w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            w.setContentSize(NSSize(width: 640, height: 560))
+            w.isReleasedWhenClosed = false
+            w.center()
+            window = w
+        }
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+struct SettingsView: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        TabView {
+            GeneralTab(controller: controller, settings: settings)
+                .tabItem { Label("General", systemImage: "gearshape") }
+            HintsTab(settings: settings)
+                .tabItem { Label("Hints", systemImage: "character.cursor.ibeam") }
+            WindowManagerTab(controller: controller, settings: settings)
+                .tabItem { Label("Windows", systemImage: "rectangle.split.3x1") }
+            ShortcutsTab(controller: controller, settings: settings)
+                .tabItem { Label("Shortcuts", systemImage: "keyboard") }
+        }
+        .padding()
+        .frame(minWidth: 600, minHeight: 500)
+    }
+}
+
+private struct GeneralTab: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Form {
+            Section("Permissions") {
+                HStack {
+                    Image(systemName: controller.isTrusted ? "checkmark.circle.fill" : "xmark.circle.fill")
+                        .foregroundStyle(controller.isTrusted ? .green : .red)
+                    Text(controller.isTrusted ? "Accessibility access granted" : "Accessibility access is required")
+                    Spacer()
+                    if !controller.isTrusted {
+                        Button("Open System Settings") {
+                            AX.requestTrust()
+                            AX.openAccessibilitySettings()
+                        }
+                    }
+                }
+            }
+            Section("Startup") {
+                Toggle("Launch at login", isOn: Binding(
+                    get: { controller.launchAtLogin },
+                    set: { controller.launchAtLogin = $0 }
+                ))
+            }
+            Section("Displays") {
+                Toggle("Move the mouse pointer when focusing another display", isOn: $settings.moveMouseWithDisplayFocus)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct HintsTab: View {
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Hint characters", text: $settings.hintAlphabet)
+                    .font(.system(.body, design: .monospaced))
+                Text("Labels are built from these characters, in this order. With \(settings.effectiveAlphabet.count) characters: up to \(settings.effectiveAlphabet.count) targets use 1 character, up to \(settings.effectiveAlphabet.count * settings.effectiveAlphabet.count) use 2, then 3…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Stepper("Minimum label length: \(settings.hintMinLength)", value: $settings.hintMinLength, in: 1...4)
+                HStack {
+                    Text("Label size")
+                    Slider(value: $settings.hintFontSize, in: 9...22, step: 1)
+                    Text("\(Int(settings.hintFontSize)) pt").monospacedDigit()
+                }
+            } header: {
+                Text("Labels")
+            }
+            Section("What gets labelled") {
+                Toggle("Every visible window on the display (not only the frontmost app)", isOn: $settings.hintAllWindows)
+                Toggle("Menu bar of the frontmost app", isOn: $settings.hintIncludeMenuBar)
+                Toggle("Dock", isOn: $settings.hintIncludeDock)
+            }
+            Section("While typing the last character") {
+                Text("Plain key: click · ⇧ Shift: right-click · ⌘ Command: double-click · ⌥ Option: move pointer only · ⌫ undo a character · ⎋ cancel")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct WindowManagerTab: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var settings: AppSettings
+    @State private var presetsText = ""
+    @State private var floatingText = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Enable window manager", isOn: Binding(
+                    get: { controller.windowManagerRunning },
+                    set: { controller.setWindowManager(enabled: $0) }
+                ))
+                Text("Windows are laid out as columns on a horizontal strip per display. The strip scrolls to keep the focused window in view.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section("Size") {
+                TextField("Width presets (%)", text: $presetsText)
+                    .onSubmit(savePresets)
+                    .onAppear {
+                        presetsText = settings.widthPresets.map { String(Int(($0 * 100).rounded())) }.joined(separator: ", ")
+                    }
+                Text("Comma separated, used by Cycle width. Press ↩ to apply.")
+                    .font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Text("New window width")
+                    Slider(value: $settings.defaultWidth, in: 0.2...1, step: 0.05)
+                    Text("\(Int(settings.defaultWidth * 100))%").monospacedDigit().frame(width: 44)
+                }
+                HStack {
+                    Text("Gap between windows")
+                    Slider(value: $settings.gap, in: 0...40, step: 1)
+                    Text("\(Int(settings.gap)) pt").monospacedDigit().frame(width: 44)
+                }
+                HStack {
+                    Text("Gap at screen edges")
+                    Slider(value: $settings.outerGap, in: 0...40, step: 1)
+                    Text("\(Int(settings.outerGap)) pt").monospacedDigit().frame(width: 44)
+                }
+                Picker("Centre focused column", selection: $settings.centerMode) {
+                    ForEach(AppSettings.CenterMode.allCases) { Text($0.title).tag($0) }
+                }
+            }
+            Section("Appearance") {
+                Toggle("Focus border", isOn: $settings.focusBorder)
+                if settings.focusBorder {
+                    HStack {
+                        Text("Border width")
+                        Slider(value: $settings.focusBorderWidth, in: 1...10, step: 1)
+                        Text("\(Int(settings.focusBorderWidth)) pt").monospacedDigit().frame(width: 44)
+                    }
+                }
+                Toggle("Dim inactive windows", isOn: $settings.dimInactive)
+                Toggle("Mouse follows focus", isOn: $settings.mouseFollowsFocus)
+            }
+            Section("Floating apps") {
+                TextField("Bundle identifiers", text: $floatingText, axis: .vertical)
+                    .font(.system(.body, design: .monospaced))
+                    .onSubmit(saveFloating)
+                    .onAppear { floatingText = settings.floatingBundleIDs.joined(separator: "\n") }
+                HStack {
+                    Text("One per line. These apps are never tiled.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Add frontmost app") {
+                        if let id = NSWorkspace.shared.runningApplications.first(where: { $0.isActive && $0.bundleIdentifier != Bundle.main.bundleIdentifier })?.bundleIdentifier {
+                            floatingText += (floatingText.isEmpty ? "" : "\n") + id
+                            saveFloating()
+                        }
+                    }
+                    Button("Apply", action: saveFloating)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func savePresets() {
+        let values = presetsText.split(whereSeparator: { $0 == "," || $0 == " " })
+            .compactMap { Double($0) }
+            .map { $0 > 1 ? $0 / 100 : $0 }
+            .filter { $0 > 0 && $0 <= 1 }
+        if !values.isEmpty { settings.widthPresets = values.sorted() }
+    }
+
+    private func saveFloating() {
+        settings.floatingBundleIDs = floatingText.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+}
+
+private struct ShortcutsTab: View {
+    @ObservedObject var controller: AppController
+    @ObservedObject var settings: AppSettings
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !controller.failedShortcuts.isEmpty {
+                Label("Couldn't register: \(controller.failedShortcuts.map(\.title).joined(separator: ", ")). Another app may already use them.",
+                      systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+            }
+            Form {
+                ForEach(Action.Group.allCases, id: \.self) { group in
+                    Section(group.rawValue) {
+                        ForEach(Action.allCases.filter { $0.group == group }) { action in
+                            HStack {
+                                Text(action.title)
+                                Spacer()
+                                ShortcutRecorder(action: action, settings: settings)
+                            }
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            HStack {
+                Text("Click a shortcut, then press the new keys. ⌫ clears, ⎋ cancels. Window shortcuts are active only while the window manager runs.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Restore defaults") { settings.resetBindings() }
+            }
+        }
+    }
+}

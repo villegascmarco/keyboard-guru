@@ -1,0 +1,116 @@
+import AppKit
+import ApplicationServices
+
+/// A window tiled by the window manager.
+final class ManagedWindow {
+    let id: CGWindowID
+    let element: AXUIElement
+    let pid: pid_t
+    /// Relative height inside a stacked column.
+    var heightWeight: CGFloat = 1
+    /// Last frame we applied (AX coordinates). Used to skip redundant moves.
+    var appliedFrame: CGRect?
+    /// Whether the window is currently pushed off-screen.
+    var isParked = false
+
+    init(id: CGWindowID, element: AXUIElement, pid: pid_t) {
+        self.id = id
+        self.element = element
+        self.pid = pid
+    }
+
+    var title: String {
+        let t = element.title ?? ""
+        if !t.isEmpty { return t }
+        return NSRunningApplication(processIdentifier: pid)?.localizedName ?? "Window"
+    }
+}
+
+/// A column on the strip. Holds one window, or several stacked / tabbed.
+final class Column {
+    var windows: [ManagedWindow]
+    var activeIndex = 0
+    var widthFraction: CGFloat
+    var isFullWidth = false
+    var isTabbed = false
+
+    init(window: ManagedWindow, width: CGFloat) {
+        windows = [window]
+        widthFraction = width
+    }
+
+    var active: ManagedWindow? {
+        windows.isEmpty ? nil : windows[min(max(activeIndex, 0), windows.count - 1)]
+    }
+
+    func clampActive() {
+        activeIndex = windows.isEmpty ? 0 : min(max(activeIndex, 0), windows.count - 1)
+    }
+}
+
+/// The horizontally scrolling strip of columns that belongs to one display.
+final class Strip {
+    let displayID: CGDirectDisplayID
+    var columns: [Column] = []
+    var focusedIndex = 0
+    /// Offset (points) of the viewport's left edge within the strip.
+    var scroll: CGFloat = 0
+    /// One-shot request to centre the focused column on the next layout.
+    var centerRequested = false
+
+    init(displayID: CGDirectDisplayID) {
+        self.displayID = displayID
+    }
+
+    var focusedColumn: Column? {
+        columns.isEmpty ? nil : columns[min(max(focusedIndex, 0), columns.count - 1)]
+    }
+
+    func clampFocus() {
+        focusedIndex = columns.isEmpty ? 0 : min(max(focusedIndex, 0), columns.count - 1)
+    }
+
+    var allWindows: [ManagedWindow] { columns.flatMap(\.windows) }
+
+    func locate(_ id: CGWindowID) -> (column: Int, row: Int)? {
+        for (c, column) in columns.enumerated() {
+            if let r = column.windows.firstIndex(where: { $0.id == id }) { return (c, r) }
+        }
+        return nil
+    }
+
+    /// Adds a column for a newly discovered window.
+    /// - initial: the first scan when the window manager starts (keeps screen order).
+    /// - isFocusedWindow: the new window is the one that actually has keyboard focus.
+    func addNewWindow(_ column: Column, isFocusedWindow: Bool, initial: Bool) {
+        if initial || columns.isEmpty {
+            columns.append(column)
+        } else {
+            // New windows open beside the focused one.
+            columns.insert(column, at: min(focusedIndex + 1, columns.count))
+        }
+        // Only follow the new window if it really has keyboard focus. A window a
+        // background app pops up must not steal focus or scroll the strip. If it
+        // gains focus later, `focusDidChange` moves the strip to it then.
+        if isFocusedWindow {
+            focusedIndex = columns.firstIndex { $0 === column } ?? focusedIndex
+        }
+    }
+
+    /// Removes a window, deleting its column if it becomes empty.
+    @discardableResult
+    func remove(_ id: CGWindowID) -> ManagedWindow? {
+        guard let (c, r) = locate(id) else { return nil }
+        let column = columns[c]
+        let window = column.windows.remove(at: r)
+        if column.windows.isEmpty {
+            columns.remove(at: c)
+            if focusedIndex > c || focusedIndex >= columns.count { focusedIndex -= 1 }
+        } else if column.activeIndex >= r && column.activeIndex > 0 {
+            column.activeIndex -= 1
+        }
+        clampFocus()
+        column.clampActive()
+        return window
+    }
+}

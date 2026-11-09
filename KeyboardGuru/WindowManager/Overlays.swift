@@ -24,10 +24,20 @@ final class FocusBorder {
         panel.contentView = view
     }
 
-    func show(aroundAX frame: CGRect, width: CGFloat) {
+    /// `animated` glides the border from where it is (focus moved without the
+    /// strip scrolling); otherwise it jumps.
+    func show(aroundAX frame: CGRect, width: CGFloat, animated: Bool = false) {
         view.lineWidth = width
-        let outset = frame.insetBy(dx: -width, dy: -width)
-        panel.setFrame(Geometry.cocoaRect(fromAX: outset), display: true)
+        let target = Geometry.cocoaRect(fromAX: frame.insetBy(dx: -width, dy: -width))
+        if animated, panel.isVisible, panel.frame != target {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.2
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 0.9, 0.3, 1)
+                panel.animator().setFrame(target, display: true)
+            }
+        } else if panel.frame != target {
+            panel.setFrame(target, display: true)
+        }
         view.needsDisplay = true
         panel.orderFrontRegardless()
     }

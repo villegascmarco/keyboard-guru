@@ -1,24 +1,35 @@
 import AppKit
 import QuartzCore
 
-/// A smooth horizontal slide done with snapshots instead of the real windows.
+/// Carousel-style slides done with snapshots instead of the real windows.
 ///
-/// Moving real windows through the Accessibility API is slow (several ms per
-/// window per frame) and the windows can't be clipped to one display. So we:
-///   1. snapshot the windows that will move,
-///   2. cover the display with a click-through overlay showing those snapshots
-///      at their old frames, and tuck the real windows away out of sight,
-///   3. let Core Animation glide the snapshots to their new frames (GPU, full
+/// Every window has a spot on its display's strip (the "belt"). When focus
+/// changes, the whole belt slides together: every window moves by the same
+/// amount, entering and leaving through the side edges of the display.
+///
+/// Moving real windows through the Accessibility API is too slow for that
+/// (several ms per window per frame) and can't be clipped to one display, so:
+///   1. snapshot the windows on the belt that are, or will be, on screen,
+///   2. cover the display with a click-through overlay showing the snapshots
+///      at their old belt spots, and tuck the real windows away,
+///   3. let Core Animation glide the snapshots to their new spots (GPU, full
 ///      refresh rate, clipped to the display),
 ///   4. drop the real windows at their final frames and remove the overlay.
 final class SlideTransition {
     struct Move {
         let window: ManagedWindow
+        /// Belt spots (AX coordinates) before and after.
         let from: CGRect
         let to: CGRect
+        /// 0 when the window isn't really shown at that end (e.g. a partly
+        /// visible column that is parked), so it fades instead of popping.
+        let fromAlpha: Float
+        let toAlpha: Float
+        /// Real frame now, and the real frame to set when the slide lands.
+        let current: CGRect?
+        let final: CGRect
     }
 
-    var duration: CFTimeInterval = 0.24
     var onFinish: (() -> Void)?
     private(set) var isRunning = false
 
@@ -32,15 +43,21 @@ final class SlideTransition {
         let window: ManagedWindow
         let layer: CALayer
         var to: CGRect
-        init(window: ManagedWindow, layer: CALayer, to: CGRect) {
+        var toAlpha: Float
+        var final: CGRect
+        init(window: ManagedWindow, layer: CALayer, to: CGRect, toAlpha: Float, final: CGRect) {
             self.window = window
             self.layer = layer
             self.to = to
+            self.toAlpha = toAlpha
+            self.final = final
         }
     }
 
     private var tracks: [CGWindowID: Track] = [:]
     private var pending: [CGWindowID: Move] = [:]
+    private var pendingDuration: CFTimeInterval = 0.25
+    private var pendingBounce: CGFloat?
     private var capturing = false
     private var generation = 0
 
@@ -48,20 +65,60 @@ final class SlideTransition {
 
     func prefetch() { snapshotter.prefetch() }
 
-    /// Animates `moves` on `screen`. Moves that never touch the screen are
+    /// Slides `moves` on `screen`. Moves that never touch the screen are
     /// applied straight away.
-    func run(_ moves: [Move], on screen: NSScreen) {
+    func run(_ moves: [Move], on screen: NSScreen, duration: CFTimeInterval) {
         if isRunning, let current = self.screen, current != screen { finishNow() }
         let clip = screen.axVisibleFrame
         for m in moves {
             let id = m.window.id
             if tracks[id] == nil, pending[id] == nil, !clip.intersects(m.from), !clip.intersects(m.to) {
-                m.window.element.setFrame(m.to)
+                m.window.element.setFrame(m.final)
                 continue
             }
-            let from = pending[id]?.from ?? m.from
-            pending[id] = Move(window: m.window, from: from, to: m.to)
+            if let earlier = pending[id] {
+                pending[id] = Move(window: m.window, from: earlier.from, to: m.to, fromAlpha: earlier.fromAlpha,
+                                   toAlpha: m.toAlpha, current: earlier.current, final: m.final)
+            } else {
+                pending[id] = m
+            }
         }
+        pendingDuration = duration
+        begin(on: screen, clip: clip)
+    }
+
+    /// Nudges the visible windows by `dx` and springs back: "end of the strip".
+    func bounce(_ windows: [(window: ManagedWindow, frame: CGRect)], dx: CGFloat, on screen: NSScreen) {
+        guard !isRunning, !windows.isEmpty else { return }
+        let clip = screen.axVisibleFrame
+        for (window, frame) in windows where clip.intersects(frame) {
+            pending[window.id] = Move(window: window, from: frame, to: frame, fromAlpha: 1, toAlpha: 1,
+                                      current: frame, final: frame)
+        }
+        pendingBounce = dx
+        pendingDuration = 0.22
+        begin(on: screen, clip: clip)
+    }
+
+    /// Lands everything immediately.
+    func finishNow() {
+        generation += 1
+        pending.values.forEach { $0.window.element.setFrame($0.final) }
+        pending.removeAll()
+        pendingBounce = nil
+        tracks.values.forEach {
+            $0.window.element.setFrame($0.final)
+            $0.layer.removeFromSuperlayer()
+        }
+        tracks.removeAll()
+        container?.removeAllAnimations()
+        panel?.orderOut(nil)
+        isRunning = false
+    }
+
+    // MARK: - Running
+
+    private func begin(on screen: NSScreen, clip: CGRect) {
         guard !pending.isEmpty, !capturing else { return }
         isRunning = true
         self.screen = screen
@@ -70,67 +127,67 @@ final class SlideTransition {
         let needed = pending.values.filter { tracks[$0.window.id] == nil }
         guard !needed.isEmpty else { start(images: [:]); return }
         capturing = true
-        snapshotter.capture(needed.map { ($0.window.id, $0.from.size) }, scale: screen.backingScaleFactor,
-                            timeout: 0.12) { [weak self] images in
+        let requests = needed.map { (id: $0.window.id, size: $0.current?.size ?? $0.from.size) }
+        snapshotter.capture(requests, scale: screen.backingScaleFactor, timeout: 0.12) { [weak self] images in
             guard let self else { return }
             self.capturing = false
             self.start(images: images)
         }
     }
 
-    /// Lands everything immediately.
-    func finishNow() {
-        generation += 1
-        pending.values.forEach { $0.window.element.setFrame($0.to) }
-        pending.removeAll()
-        tracks.values.forEach {
-            $0.window.element.setFrame($0.to)
-            $0.layer.removeFromSuperlayer()
-        }
-        tracks.removeAll()
-        panel?.orderOut(nil)
-        isRunning = false
-    }
-
-    // MARK: - Running
-
     private func start(images: [CGWindowID: CGImage]) {
         let moves = Array(pending.values)
         pending.removeAll()
-        guard let screen, let container = preparePanel(on: screen) else { finishNow(); return }
+        guard let screen, let container = preparePanel() else { finishNow(); return }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        // Freeze every in-flight snapshot where it is right now.
+        // Freeze every in-flight snapshot where it is right now, and measure
+        // how far the belt still lags behind its old target.
+        var lags: [CGFloat] = []
         for track in tracks.values {
             let current = track.layer.presentation()?.frame ?? track.layer.frame
+            let opacity = track.layer.presentation()?.opacity ?? track.layer.opacity
+            lags.append(current.minX - local(track.to).minX)
             track.layer.removeAllAnimations()
             track.layer.frame = current
+            track.layer.opacity = opacity
         }
-        var toHide: [(track: Track, resize: Bool)] = []
+        lags.sort()
+        let lag = lags.isEmpty ? 0 : lags[lags.count / 2]
+
+        var toHide: [(window: ManagedWindow, size: CGSize?)] = []
         for m in moves {
             let id = m.window.id
+            let resize = m.current.map { $0.size != m.final.size } ?? false
             if let track = tracks[id] {
                 track.to = m.to
-                if m.from.size != m.to.size { m.window.element.setSize(m.to.size) }
+                track.toAlpha = m.toAlpha
+                if track.final.size != m.final.size { m.window.element.setSize(m.final.size) }
+                track.final = m.final
             } else if let image = images[id] {
                 let layer = CALayer()
                 layer.contents = image
                 layer.contentsGravity = .resize
                 layer.contentsScale = screen.backingScaleFactor
-                layer.frame = local(m.from)
+                // New windows join a belt that may still be moving: line them up with it.
+                layer.frame = local(m.from).offsetBy(dx: lag, dy: 0)
+                layer.opacity = m.fromAlpha
                 container.addSublayer(layer)
-                let track = Track(window: m.window, layer: layer, to: m.to)
-                tracks[id] = track
-                toHide.append((track, m.from.size != m.to.size))
+                tracks[id] = Track(window: m.window, layer: layer, to: m.to, toAlpha: m.toAlpha, final: m.final)
+                if let current = m.current, screen.axFrame.insetBy(dx: -1, dy: -1).intersects(current) {
+                    toHide.append((m.window, resize ? m.final.size : nil))
+                } else if resize {
+                    m.window.element.setSize(m.final.size)
+                }
             } else {
                 // No snapshot in time: just jump this one.
-                m.window.element.setFrame(m.to)
+                m.window.element.setFrame(m.final)
             }
         }
         CATransaction.commit()
 
-        guard !tracks.isEmpty else { cleanUp(generation: generation); return }
+        guard !tracks.isEmpty else { pendingBounce = nil; cleanUp(generation: generation); return }
 
         panel?.orderFrontRegardless()
         panel?.display()
@@ -138,35 +195,49 @@ final class SlideTransition {
 
         generation += 1
         let gen = generation
+        let duration = pendingDuration
+        let bounce = pendingBounce
+        pendingBounce = nil
         // Give the overlay one frame to reach the screen before the real
         // windows disappear underneath it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
             guard let self, gen == self.generation else { return }
-            for (track, resize) in toHide {
-                if resize { track.window.element.setSize(track.to.size) }
-                track.window.element.setPosition(self.hiddenOrigin)
+            for (window, size) in toHide {
+                if let size { window.element.setSize(size) }
+                window.element.setPosition(self.hiddenOrigin)
             }
-            self.animate(generation: gen)
+            self.animate(generation: gen, duration: duration, bounce: bounce)
         }
     }
 
-    private func animate(generation gen: Int) {
+    private func animate(generation gen: Int, duration: CFTimeInterval, bounce: CGFloat?) {
         CATransaction.begin()
         CATransaction.setAnimationDuration(duration)
-        // Ease-out: leaves quickly, settles gently.
+        // Leaves quickly, settles gently.
         CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(controlPoints: 0.22, 0.9, 0.3, 1))
         CATransaction.setCompletionBlock { [weak self] in
             guard let self, gen == self.generation else { return }
             self.land(generation: gen)
         }
-        for track in tracks.values { track.layer.frame = local(track.to) }
+        for track in tracks.values {
+            track.layer.frame = local(track.to)
+            track.layer.opacity = track.toAlpha
+        }
+        if let bounce {
+            let nudge = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            nudge.values = [0, bounce, 0]
+            nudge.keyTimes = [0, 0.35, 1]
+            nudge.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+            nudge.duration = duration
+            container?.add(nudge, forKey: "bounce")
+        }
         CATransaction.commit()
     }
 
     private func land(generation gen: Int) {
         let landed = Array(tracks.values)
         tracks.removeAll()
-        for track in landed { track.window.element.setFrame(track.to) }
+        for track in landed { track.window.element.setFrame(track.final) }
         // Keep the snapshots up for two more frames while the real windows
         // reach the window server, so there is no flash.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
@@ -200,7 +271,7 @@ final class SlideTransition {
         r.offsetBy(dx: -clip.minX, dy: -clip.minY)
     }
 
-    private func preparePanel(on screen: NSScreen) -> CALayer? {
+    private func preparePanel() -> CALayer? {
         let panel = self.panel ?? {
             let p = makeOverlayPanel(level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1),
                                      clickThrough: true)

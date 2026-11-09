@@ -12,6 +12,9 @@ final class ManagedWindow {
     var appliedFrame: CGRect?
     /// Whether the window is currently pushed off-screen.
     var isParked = false
+    /// Where the window sits on its strip's belt (AX coordinates), whether or
+    /// not it is on screen. Nil for hidden tabs. Drives carousel slides.
+    var beltFrame: CGRect?
 
     init(id: CGWindowID, element: AXUIElement, pid: pid_t) {
         self.id = id

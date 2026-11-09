@@ -27,12 +27,13 @@ final class WindowManager {
     private let stripIndicator = StripIndicator()
     private let animator = WindowAnimator()
     private let slide = SlideTransition()
-    /// Moves collected while a command lays out, played as one slide.
-    private var pendingMoves: [(move: SlideTransition.Move, screen: NSScreen)] = []
-    /// Screen of the strip currently being laid out.
-    private var layoutScreen: NSScreen?
     /// Whether snapshot slides can be used for the current command.
     private var useSlide = false
+    /// Window state when the current command started (to diff belt spots).
+    private var before: [CGWindowID: (belt: CGRect?, applied: CGRect?, parked: Bool)] = [:]
+    private var beforeFocus: [ObjectIdentifier: Int] = [:]
+    /// Real frames the command wants, set once the slide lands.
+    private var deferred: [CGWindowID: (window: ManagedWindow, frame: CGRect)] = [:]
     /// True while a user command is laying out, so moves are animated.
     private var animateLayout = false
     /// Window that is about to receive focus; shown as focused right away.
@@ -339,7 +340,6 @@ final class WindowManager {
 
     private func layout(_ strip: Strip, decorate: Bool = true) {
         guard let screen = screen(for: strip) else { return }
-        layoutScreen = screen
         strip.clampFocus()
         let area = workArea(for: screen)
         let gap = CGFloat(settings.gap)
@@ -356,6 +356,8 @@ final class WindowManager {
 
         for (i, column) in strip.columns.enumerated() {
             let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
+            column.windows.forEach { $0.beltFrame = nil }
+            for (window, frame) in beltFrames(of: column, in: rect) { window.beltFrame = frame }
             switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens) {
             case .place:
                 place(column, in: rect, screen: screen)
@@ -383,25 +385,33 @@ final class WindowManager {
         }
     }
 
-    private func place(_ column: Column, in rect: CGRect, screen: NSScreen) {
+    /// Frames of a column's visible windows when the column sits at `rect`.
+    private func beltFrames(of column: Column, in rect: CGRect) -> [(window: ManagedWindow, frame: CGRect)] {
         column.clampActive()
         if column.isTabbed && column.windows.count > 1 {
+            guard let active = column.active else { return [] }
             let tabH = TabBars.height + 4
-            for (i, window) in column.windows.enumerated() {
-                if i == column.activeIndex {
-                    apply(CGRect(x: rect.minX, y: rect.minY + tabH, width: rect.width, height: rect.height - tabH), to: window)
-                } else {
-                    park(window, side: .right, screen: screen, height: rect.height - tabH, y: rect.minY + tabH)
-                }
-            }
-            return
+            return [(active, CGRect(x: rect.minX, y: rect.minY + tabH, width: rect.width, height: rect.height - tabH))]
         }
         let gap = CGFloat(settings.gap)
         let heights = StripLayout.stackHeights(weights: column.windows.map(\.heightWeight), height: rect.height, gap: gap)
         var y = rect.minY
+        var result: [(window: ManagedWindow, frame: CGRect)] = []
         for (window, h) in zip(column.windows, heights) {
-            apply(CGRect(x: rect.minX, y: y, width: rect.width, height: h), to: window)
+            result.append((window, CGRect(x: rect.minX, y: y, width: rect.width, height: h)))
             y += h + gap
+        }
+        return result
+    }
+
+    private func place(_ column: Column, in rect: CGRect, screen: NSScreen) {
+        let frames = beltFrames(of: column, in: rect)
+        for (window, frame) in frames { apply(frame, to: window) }
+        if column.isTabbed && column.windows.count > 1 {
+            let tabH = TabBars.height + 4
+            for (i, window) in column.windows.enumerated() where i != column.activeIndex {
+                park(window, side: .right, screen: screen, height: rect.height - tabH, y: rect.minY + tabH)
+            }
         }
     }
 
@@ -430,8 +440,9 @@ final class WindowManager {
         window.isParked = false
         if let last = window.appliedFrame, last.integral == frame.integral { return }
         let from = animator.currentFrame(of: window.id) ?? window.appliedFrame
-        if animateLayout, settings.animateWindows, let from, useSlide, let screen = layoutScreen {
-            pendingMoves.append((SlideTransition.Move(window: window, from: from, to: frame), screen))
+        if animateLayout, useSlide {
+            // Played as part of the carousel slide once the command finishes.
+            deferred[window.id] = (window, frame)
         } else if animateLayout, settings.animateWindows, let from, abs(from.minY - frame.minY) < 1,
                   isVisible(from) || isVisible(frame) {
             // Fallback without Screen Recording: move the real windows, but only
@@ -452,23 +463,74 @@ final class WindowManager {
     private func beginAnimatedLayout() {
         animateLayout = true
         useSlide = settings.animateWindows && SlideTransition.isAvailable
+        guard useSlide else { return }
+        before.removeAll()
+        beforeFocus.removeAll()
+        for strip in strips.values {
+            beforeFocus[ObjectIdentifier(strip)] = strip.focusedIndex
+            for w in strip.allWindows { before[w.id] = (w.beltFrame, w.appliedFrame, w.isParked) }
+        }
     }
 
-    /// Plays the moves collected during the command as one slide.
+    /// Turns the difference between the belt before and after the command
+    /// into one carousel slide: every window moves from its old belt spot to
+    /// its new one, so the whole strip glides together.
     private func endAnimatedLayout() {
         animateLayout = false
-        let moves = pendingMoves
-        pendingMoves.removeAll()
-        guard let screen = moves.first?.screen else { return }
-        // A slide covers one display; anything elsewhere just jumps.
-        let here = moves.filter { $0.screen == screen }.map(\.move)
-        moves.filter { $0.screen != screen }.forEach { $0.move.window.element.setFrame($0.move.to) }
-        slide.run(here, on: screen)
-        if slide.isRunning {
-            focusBorder.hide()
-            dimOverlays.hideAll()
-            tabBars.hideAll()
+        guard useSlide else { return }
+        var remaining = deferred
+        deferred.removeAll()
+
+        var best: (screen: NSScreen, moves: [SlideTransition.Move], steps: Int)?
+        for strip in strips.values {
+            guard let screen = screen(for: strip) else { continue }
+            let clip = screen.axVisibleFrame
+            var moves: [SlideTransition.Move] = []
+            for w in strip.allWindows {
+                guard let b = before[w.id], let from = b.belt, let to = w.beltFrame, let final = w.appliedFrame,
+                      from.integral != to.integral || remaining[w.id] != nil,
+                      clip.intersects(from) || clip.intersects(to) else { continue }
+                // A spot that is on screen but where the window is parked (a
+                // partly visible column next to another display) fades.
+                let fromAlpha: Float = !b.parked || !clip.intersects(from) ? 1 : 0
+                let toAlpha: Float = !w.isParked || !clip.intersects(to) ? 1 : 0
+                moves.append(SlideTransition.Move(window: w, from: from, to: to, fromAlpha: fromAlpha,
+                                                  toAlpha: toAlpha, current: b.applied, final: final))
+            }
+            if !moves.isEmpty, moves.count > (best?.moves.count ?? 0) {
+                let steps = abs(strip.focusedIndex - (beforeFocus[ObjectIdentifier(strip)] ?? strip.focusedIndex))
+                best = (screen, moves, steps)
+            }
         }
+        before.removeAll()
+
+        if let best {
+            best.moves.forEach { remaining[$0.window.id] = nil }
+            // One step ≈ 0.25 s; longer jumps glide a little longer, up to 0.35 s.
+            let duration = min(0.35, 0.25 + 0.05 * Double(max(0, best.steps - 1)))
+            slide.run(best.moves, on: best.screen, duration: duration)
+        }
+        // Anything not part of the slide (other displays, hidden tabs) jumps.
+        remaining.values.forEach { $0.window.element.setFrame($0.frame) }
+        hideDecorationsIfSliding()
+    }
+
+    private func hideDecorationsIfSliding() {
+        guard slide.isRunning else { return }
+        focusBorder.hide()
+        dimOverlays.hideAll()
+        tabBars.hideAll()
+    }
+
+    /// "End of the strip" nudge when focus can't move any further.
+    private func bounce(_ strip: Strip, dx: CGFloat) {
+        guard useSlide, !slide.isRunning, let screen = screen(for: strip) else { return }
+        let visible = strip.allWindows.compactMap { w -> (window: ManagedWindow, frame: CGRect)? in
+            guard !w.isParked, let frame = w.appliedFrame else { return nil }
+            return (w, frame)
+        }
+        slide.bounce(visible, dx: dx, on: screen)
+        hideDecorationsIfSliding()
     }
 
     // MARK: - Decorations (focus border, dimming, tab bars)
@@ -499,7 +561,8 @@ final class WindowManager {
         }
 
         if settings.focusBorder, let frame = focusedFrame {
-            focusBorder.show(aroundAX: frame, width: CGFloat(settings.focusBorderWidth))
+            focusBorder.show(aroundAX: frame, width: CGFloat(settings.focusBorderWidth),
+                             animated: settings.animateWindows && refreshFocus)
         } else {
             focusBorder.hide()
         }
@@ -557,8 +620,14 @@ final class WindowManager {
         defer { indicatorStrip = nil; endAnimatedLayout() }
 
         switch action {
-        case .focusLeft: focusColumn(strip.focusedIndex - 1, in: strip)
-        case .focusRight: focusColumn(strip.focusedIndex + 1, in: strip)
+        case .focusLeft:
+            let atEnd = strip.focusedIndex == 0
+            focusColumn(strip.focusedIndex - 1, in: strip)
+            if atEnd { bounce(strip, dx: 14) }
+        case .focusRight:
+            let atEnd = strip.focusedIndex >= strip.columns.count - 1
+            focusColumn(strip.focusedIndex + 1, in: strip)
+            if atEnd { bounce(strip, dx: -14) }
         case .focusFirst: focusColumn(0, in: strip)
         case .focusLast: focusColumn(strip.columns.count - 1, in: strip)
         case .focusUp, .focusDown:

@@ -43,6 +43,7 @@ struct SettingsView: View {
 private struct GeneralTab: View {
     @ObservedObject var controller: AppController
     @ObservedObject var settings: AppSettings
+    @State private var screenRecording = WindowSnapshotter.hasPermission
 
     var body: some View {
         Form {
@@ -59,6 +60,16 @@ private struct GeneralTab: View {
                         }
                     }
                 }
+                HStack {
+                    Image(systemName: screenRecording ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .foregroundStyle(screenRecording ? .green : .orange)
+                    Text(screenRecording ? "Screen Recording granted: windows slide smoothly"
+                                         : "Screen Recording makes window slides smooth (used only for the animation)")
+                    Spacer()
+                    if !screenRecording {
+                        Button("Allow") { WindowSnapshotter.requestPermission() }
+                    }
+                }
             }
             Section("Startup") {
                 Toggle("Launch at login", isOn: Binding(
@@ -71,6 +82,9 @@ private struct GeneralTab: View {
             }
         }
         .formStyle(.grouped)
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            screenRecording = WindowSnapshotter.hasPermission
+        }
     }
 }
 
@@ -171,6 +185,7 @@ private struct WindowManagerTab: View {
                 }
                 Toggle("Dim inactive windows", isOn: $settings.dimInactive)
                 Toggle("Mouse follows focus", isOn: $settings.mouseFollowsFocus)
+                Toggle("Animate window movement", isOn: $settings.animateWindows)
             }
             Section("Floating apps") {
                 TextField("Bundle identifiers", text: $floatingText, axis: .vertical)

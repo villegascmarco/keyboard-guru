@@ -64,6 +64,7 @@ final class AppSettings: ObservableObject {
     @Published var focusBorder: Bool { didSet { defaults.set(focusBorder, forKey: Keys.focusBorder) } }
     @Published var focusBorderWidth: Double { didSet { defaults.set(focusBorderWidth, forKey: Keys.focusBorderWidth) } }
     @Published var dimInactive: Bool { didSet { defaults.set(dimInactive, forKey: Keys.dimInactive) } }
+    @Published var animateWindows: Bool { didSet { defaults.set(animateWindows, forKey: Keys.animateWindows) } }
     @Published var mouseFollowsFocus: Bool { didSet { defaults.set(mouseFollowsFocus, forKey: Keys.mouseFollowsFocus) } }
     @Published var floatingBundleIDs: [String] { didSet { defaults.set(floatingBundleIDs, forKey: Keys.floatingApps) } }
 
@@ -99,6 +100,7 @@ final class AppSettings: ObservableObject {
         static let focusBorderWidth = "focusBorderWidth"
         static let dimInactive = "dimInactive"
         static let mouseFollowsFocus = "mouseFollowsFocus"
+        static let animateWindows = "animateWindows"
         static let floatingApps = "floatingBundleIDs"
     }
 
@@ -125,6 +127,7 @@ final class AppSettings: ObservableObject {
             Keys.focusBorderWidth: 4.0,
             Keys.dimInactive: false,
             Keys.mouseFollowsFocus: false,
+            Keys.animateWindows: true,
             Keys.floatingApps: ["com.apple.calculator", "com.apple.systempreferences"],
         ])
         hintAlphabet = d.string(forKey: Keys.hintAlphabet) ?? "asdfghjkl"
@@ -145,6 +148,7 @@ final class AppSettings: ObservableObject {
         focusBorderWidth = d.double(forKey: Keys.focusBorderWidth)
         dimInactive = d.bool(forKey: Keys.dimInactive)
         mouseFollowsFocus = d.bool(forKey: Keys.mouseFollowsFocus)
+        animateWindows = d.bool(forKey: Keys.animateWindows)
         floatingBundleIDs = d.stringArray(forKey: Keys.floatingApps) ?? []
         loadBindings()
     }

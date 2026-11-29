@@ -11,8 +11,6 @@ enum Action: String, CaseIterable, Codable, Identifiable {
     // Window manager – navigation
     case focusLeft, focusRight, focusUp, focusDown
     case focusFirst, focusLast
-    case focusColumn1, focusColumn2, focusColumn3, focusColumn4, focusColumn5
-    case focusColumn6, focusColumn7, focusColumn8, focusColumn9
     case moveLeft, moveRight, moveUp, moveDown
     case sendToNextDisplay
     case cycleFloating
@@ -41,8 +39,6 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         switch self {
         case .showHints, .focusNextDisplay, .focusPreviousDisplay: return .hints
         case .focusLeft, .focusRight, .focusUp, .focusDown, .focusFirst, .focusLast,
-             .focusColumn1, .focusColumn2, .focusColumn3, .focusColumn4, .focusColumn5,
-             .focusColumn6, .focusColumn7, .focusColumn8, .focusColumn9,
              .moveLeft, .moveRight, .moveUp, .moveDown, .sendToNextDisplay, .cycleFloating: return .navigate
         case .cycleWidth, .fullWidth, .center, .wider, .narrower, .taller, .shorter,
              .equalizeHeights: return .size
@@ -71,9 +67,6 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         case .focusDown: return "Focus down (in stack)"
         case .focusFirst: return "Focus first window"
         case .focusLast: return "Focus last window"
-        case .focusColumn1, .focusColumn2, .focusColumn3, .focusColumn4, .focusColumn5,
-             .focusColumn6, .focusColumn7, .focusColumn8, .focusColumn9:
-            return "Jump to window \(columnIndex! + 1)"
         case .moveLeft: return "Move left"
         case .moveRight: return "Move right"
         case .moveUp: return "Move up (in stack)"
@@ -98,21 +91,6 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         }
     }
 
-    var columnIndex: Int? {
-        switch self {
-        case .focusColumn1: return 0
-        case .focusColumn2: return 1
-        case .focusColumn3: return 2
-        case .focusColumn4: return 3
-        case .focusColumn5: return 4
-        case .focusColumn6: return 5
-        case .focusColumn7: return 6
-        case .focusColumn8: return 7
-        case .focusColumn9: return 8
-        default: return nil
-        }
-    }
-
     /// Default bindings. ⌃⌥ is the window-manager prefix.
     var defaultCombo: KeyCombo? {
         let co: NSEvent.ModifierFlags = [.control, .option]
@@ -128,15 +106,6 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         case .focusDown: return KeyCombo(kVK_DownArrow, co)
         case .focusFirst: return KeyCombo(kVK_LeftArrow, coc)
         case .focusLast: return KeyCombo(kVK_RightArrow, coc)
-        case .focusColumn1: return KeyCombo(kVK_ANSI_1, co)
-        case .focusColumn2: return KeyCombo(kVK_ANSI_2, co)
-        case .focusColumn3: return KeyCombo(kVK_ANSI_3, co)
-        case .focusColumn4: return KeyCombo(kVK_ANSI_4, co)
-        case .focusColumn5: return KeyCombo(kVK_ANSI_5, co)
-        case .focusColumn6: return KeyCombo(kVK_ANSI_6, co)
-        case .focusColumn7: return KeyCombo(kVK_ANSI_7, co)
-        case .focusColumn8: return KeyCombo(kVK_ANSI_8, co)
-        case .focusColumn9: return KeyCombo(kVK_ANSI_9, co)
         case .moveLeft: return KeyCombo(kVK_LeftArrow, cos)
         case .moveRight: return KeyCombo(kVK_RightArrow, cos)
         case .moveUp: return KeyCombo(kVK_UpArrow, cos)

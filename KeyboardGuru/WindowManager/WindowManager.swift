@@ -15,10 +15,16 @@ final class WindowManager {
     private var floating = Set<CGWindowID>()
     private var observers: [pid_t: AXObserver] = [:]
     private var observedWindows = Set<CGWindowID>()
+    /// Per-window bookkeeping for snapping back manual moves/resizes.
+    private var snapStates: [CGWindowID: SnapState] = [:]
     private var workspaceTokens: [NSObjectProtocol] = []
     private var cancellables = Set<AnyCancellable>()
     private var reconcileTimer: Timer?
     private var pendingReconcile: DispatchWorkItem?
+    private var pendingSettle: DispatchWorkItem?
+    /// Floating window last focused by cycleFloating (gets a focus border), and its frame.
+    private var floatingFocusID: CGWindowID?
+    private var floatingFocusFrame: CGRect?
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     private let focusBorder = FocusBorder()
@@ -44,13 +50,33 @@ final class WindowManager {
     /// Strip whose map should be shown after the next layout (set while a shortcut runs).
     private var indicatorStrip: Strip?
 
+    private final class SnapState {
+        var pending: DispatchWorkItem?
+        /// Corrections tried since the window last matched (or was accepted).
+        var attempts = 0
+        /// Frame the window had when we last tried to correct it.
+        var lastActual: CGRect?
+        /// Frame the app insisted on; left alone while it stays there.
+        var accepted: CGRect?
+    }
+
+    /// Quiet time after the last move/resize event before checking the window.
+    private let snapDelay: TimeInterval = 0.25
+    /// Frames this close (points) count as equal.
+    private let snapTolerance: CGFloat = 3
+    private let maxSnapAttempts = 2
+
     /// Width of the part of a parked window that stays visible.
     private let peek: CGFloat = 8
 
     init(settings: AppSettings) {
         self.settings = settings
         animator.onFrame = { [weak self] in self?.updateDecorations(refreshFocus: false) }
-        slide.onFinish = { [weak self] in self?.updateDecorations() }
+        slide.onFinish = { [weak self] in
+            self?.updateDecorations()
+            self?.scheduleSettledRefresh()
+        }
+        animator.onFinish = { [weak self] in self?.scheduleSettledRefresh() }
     }
 
     // MARK: - Lifecycle
@@ -112,6 +138,8 @@ final class WindowManager {
         }
         observers.removeAll()
         observedWindows.removeAll()
+        snapStates.values.forEach { $0.pending?.cancel() }
+        snapStates.removeAll()
 
         // Bring every parked window back on screen.
         for strip in strips.values {
@@ -267,9 +295,13 @@ final class WindowManager {
     private func ensureObserver(_ pid: pid_t) {
         guard observers[pid] == nil else { return }
         var observer: AXObserver?
-        let callback: AXObserverCallback = { _, _, notification, refcon in
+        let callback: AXObserverCallback = { _, element, notification, refcon in
             guard let refcon else { return }
             let wm = Unmanaged<WindowManager>.fromOpaque(refcon).takeUnretainedValue()
+            if (notification as String) == kAXWindowMovedNotification || (notification as String) == kAXWindowResizedNotification {
+                wm.windowGeometryChanged(element)
+                return
+            }
             wm.handle(notification as String)
         }
         guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return }
@@ -287,7 +319,8 @@ final class WindowManager {
     private func observeWindow(_ window: ManagedWindow) {
         guard let observer = observers[window.pid], !observedWindows.contains(window.id) else { return }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
-        for n in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification] {
+        for n in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification,
+                  kAXWindowMovedNotification, kAXWindowResizedNotification] {
             AXObserverAddNotification(observer, window.element, n as CFString, refcon)
         }
         observedWindows.insert(window.id)
@@ -303,6 +336,81 @@ final class WindowManager {
         default:
             scheduleReconcile()
         }
+    }
+
+    // MARK: - Snap back
+
+    private func managedWindow(_ id: CGWindowID) -> ManagedWindow? {
+        for strip in strips.values {
+            if let loc = strip.locate(id) { return strip.columns[loc.column].windows[loc.row] }
+        }
+        return nil
+    }
+
+    private func close(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) <= snapTolerance && abs(a.minY - b.minY) <= snapTolerance
+            && abs(a.width - b.width) <= snapTolerance && abs(a.height - b.height) <= snapTolerance
+    }
+
+    /// A managed window moved or resized (by us, an app, or the user). The
+    /// check is debounced so a drag in progress is never fought.
+    private func windowGeometryChanged(_ element: AXUIElement) {
+        guard isRunning, let id = element.windowID, !floating.contains(id), managedWindow(id) != nil else { return }
+        scheduleSnapCheck(id, after: snapDelay)
+    }
+
+    private func scheduleSnapCheck(_ id: CGWindowID, after delay: TimeInterval) {
+        let state = snapStates[id] ?? SnapState()
+        snapStates[id] = state
+        state.pending?.cancel()
+        let item = DispatchWorkItem { [weak self] in self?.snapCheck(id) }
+        state.pending = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    /// Compares the window's real frame with what we applied and puts it back
+    /// if it was moved. Gives up when the app refuses (min sizes, cell rounding).
+    private func snapCheck(_ id: CGWindowID) {
+        guard isRunning, let state = snapStates[id] else { return }
+        guard let window = managedWindow(id), !floating.contains(id), let target = window.appliedFrame else {
+            snapStates[id] = nil
+            return
+        }
+        // Our own animations and slides are in flight: look again once they land.
+        if animateLayout || slide.isRunning || animator.isAnimating || !deferred.isEmpty {
+            scheduleSnapCheck(id, after: snapDelay)
+            return
+        }
+        guard let actual = window.element.frame else { return }
+        let previous = window.actualFrame
+        window.actualFrame = actual
+
+        if close(actual, target) {
+            state.attempts = 0
+            state.lastActual = nil
+            state.accepted = nil
+        } else if let accepted = state.accepted, close(actual, accepted) {
+            // The app already told us this is as close as it gets.
+        } else if let last = state.lastActual, close(actual, last) {
+            // Our correction changed nothing: accept the app's frame.
+            state.accepted = actual
+            state.attempts = 0
+            state.lastActual = nil
+        } else if state.attempts >= maxSnapAttempts {
+            state.accepted = actual
+            state.attempts = 0
+            state.lastActual = nil
+        } else {
+            state.attempts += 1
+            state.lastActual = actual
+            state.accepted = nil
+            animator.cancel(id)
+            window.element.setFrame(target)
+            // Verify once the app has settled; this also refreshes the border.
+            scheduleSnapCheck(id, after: snapDelay)
+            return
+        }
+        if previous.map({ !close($0, actual) }) ?? !close(target, actual) { updateDecorations() }
     }
 
     /// Called when the user focuses a window by any means (click, ⌘-Tab…).
@@ -356,12 +464,16 @@ final class WindowManager {
         strip.centerRequested = false
         let xs = result.xs, widths = result.widths
         let otherScreens = NSScreen.screens.filter { $0 != screen }.map(\.axFrame)
+        // A full-width focused column owns the whole area: everything else is parked.
+        let focusedFull = strip.focusedColumn.map { $0.isFullWidth || $0.widthFraction >= 0.999 } ?? false
 
         for (i, column) in strip.columns.enumerated() {
             let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
             column.windows.forEach { $0.beltFrame = nil }
             for (window, frame) in beltFrames(of: column, in: rect) { window.beltFrame = frame }
-            switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens) {
+            var placement = StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens)
+            if focusedFull, i != strip.focusedIndex { placement = .park(i < strip.focusedIndex ? .left : .right) }
+            switch placement {
             case .place:
                 place(column, in: rect, screen: screen)
             case .park(let side):
@@ -442,6 +554,9 @@ final class WindowManager {
     private func apply(_ frame: CGRect, to window: ManagedWindow) {
         window.isParked = false
         if let last = window.appliedFrame, last.integral == frame.integral { return }
+        // A new target: forget what the app insisted on before.
+        window.actualFrame = nil
+        if let state = snapStates[window.id] { state.attempts = 0; state.lastActual = nil; state.accepted = nil }
         let from = animator.currentFrame(of: window.id) ?? window.appliedFrame
         if animateLayout, useSlide {
             // Played as part of the carousel slide once the command finishes.
@@ -480,6 +595,7 @@ final class WindowManager {
     /// its new one, so the whole strip glides together.
     private func endAnimatedLayout() {
         animateLayout = false
+        scheduleSettledRefresh()
         guard useSlide else { return }
         var remaining = deferred
         deferred.removeAll()
@@ -518,6 +634,22 @@ final class WindowManager {
         hideDecorationsIfSliding()
     }
 
+    /// Apps apply moves/resizes a little after setFrame returns, so once a layout
+    /// has landed, redraw the decorations again from the windows' real frames.
+    private func scheduleSettledRefresh() {
+        pendingSettle?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning else { return }
+            if self.animateLayout || self.slide.isRunning || self.animator.isAnimating {
+                self.scheduleSettledRefresh()
+                return
+            }
+            self.updateDecorations()
+        }
+        pendingSettle = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: item)
+    }
+
     private func hideDecorationsIfSliding() {
         guard slide.isRunning else { return }
         focusBorder.hide()
@@ -553,17 +685,24 @@ final class WindowManager {
         for strip in strips.values {
             for column in strip.columns {
                 for window in column.windows where !window.isParked {
-                    guard let frame = animator.currentFrame(of: window.id) ?? window.appliedFrame else { continue }
+                    guard let frame = displayFrame(of: window, refresh: refreshFocus) else { continue }
                     if window.id == focusedID { focusedFrame = frame } else { inactive.append((window.id, frame)) }
                 }
                 if column.isTabbed, column.windows.count > 1, let active = column.active,
-                   !active.isParked, let frame = animator.currentFrame(of: active.id) ?? active.appliedFrame {
+                   !active.isParked, let frame = displayFrame(of: active, refresh: refreshFocus) {
                     bars.append((column, CGRect(x: frame.minX, y: frame.minY - TabBars.height - 4,
                                                 width: frame.width, height: TabBars.height)))
                 }
             }
         }
 
+        // A floating window brought forward with "Focus next floating window".
+        if focusedFrame == nil, let id = focusedID, id == floatingFocusID {
+            if refreshFocus, let element = WindowFocus.focusedWindow(), element.windowID == id {
+                floatingFocusFrame = element.frame
+            }
+            focusedFrame = floatingFocusFrame
+        }
         if settings.focusBorder, let frame = focusedFrame {
             focusBorder.show(aroundAX: frame, width: CGFloat(settings.focusBorderWidth),
                              animated: settings.animateWindows && refreshFocus)
@@ -581,6 +720,16 @@ final class WindowManager {
         }
         // Card titles are AX calls; skip them on per-frame animation updates.
         if refreshFocus { updatePeekCards() }
+    }
+
+    /// Where a window really is: the in-flight animation frame, else (on full
+    /// passes) its actual frame read via AX, else the last known one.
+    private func displayFrame(of window: ManagedWindow, refresh: Bool) -> CGRect? {
+        if let f = animator.currentFrame(of: window.id) { return f }
+        if refresh, !animator.isAnimating, let actual = window.element.frame, actual.width >= 50, actual.height >= 50 {
+            window.actualFrame = actual
+        }
+        return window.actualFrame ?? window.appliedFrame
     }
 
     /// Fills the free margin on each side of the focused column with a card naming the
@@ -761,9 +910,53 @@ final class WindowManager {
         case .toggleFloat:
             toggleFloat()
 
+        case .cycleFloating:
+            cycleFloating(near: strip)
+
         default:
             break
         }
+    }
+
+    /// Standard (or reasonably sized unknown-subrole), non-minimized windows of regular apps
+    /// that are not in any strip, in a stable order.
+    private func floatingWindows() -> [(id: CGWindowID, element: AXUIElement, pid: pid_t, frame: CGRect)] {
+        var result: [(id: CGWindowID, element: AXUIElement, pid: pid_t, frame: CGRect)] = []
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular, app.processIdentifier != ownPID, !app.isHidden else { continue }
+            let pid = app.processIdentifier
+            let windows: [AXUIElement] = AX.app(pid).attribute(kAXWindowsAttribute) ?? []
+            for window in windows {
+                let values = window.attributes([kAXSubroleAttribute, kAXMinimizedAttribute, "AXFullScreen"])
+                let subrole = values[0] as? String
+                guard subrole == kAXStandardWindowSubrole || subrole == "AXUnknown",
+                      (values[1] as? Bool) != true, (values[2] as? Bool) != true,
+                      let id = window.windowID, strip(containing: id) == nil,
+                      let frame = window.frame, frame.width >= 100, frame.height >= 60 else { continue }
+                result.append((id, window, pid, frame))
+            }
+        }
+        return result.sorted { $0.id < $1.id }
+    }
+
+    /// Focuses and raises the next floating window (this display first, else any), wrapping.
+    private func cycleFloating(near strip: Strip) {
+        let all = floatingWindows()
+        let here = all.filter { NSScreen.screen(containingAX: $0.frame)?.displayID == strip.displayID }
+        let list = here.isEmpty ? all : here
+        guard !list.isEmpty else { return }
+        let current = WindowFocus.focusedWindow()?.windowID
+        let next = current.flatMap { id in list.firstIndex { $0.id == id } }.map { list[($0 + 1) % list.count] } ?? list[0]
+        floatingFocusID = next.id
+        floatingFocusFrame = next.frame
+        focusOverride = next.id
+        WindowFocus.focus(next.element, pid: next.pid)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            guard let self else { return }
+            if self.focusOverride == next.id { self.focusOverride = nil }
+            self.updateDecorations()
+        }
+        updateDecorations()
     }
 
     private func toggleFloat() {

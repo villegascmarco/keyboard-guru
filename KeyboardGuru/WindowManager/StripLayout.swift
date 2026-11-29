@@ -42,7 +42,10 @@ enum StripLayout {
             columnWidth(fraction: $0.fraction, isFullWidth: $0.isFullWidth, areaWidth: areaWidth, gap: gap)
         }
         let uncappedTotal = widths.reduce(0, +) + gap * CGFloat(widths.count - 1)
-        let peeking = peek > 0 && columns.count > 1 && uncappedTotal > areaWidth + 0.5
+        let fi = min(max(focusedIndex, 0), columns.count - 1)
+        // A full-width focused column fills the area edge to edge: no peek at all.
+        let focusedFull = columns[fi].isFullWidth || columns[fi].fraction >= 0.999
+        let peeking = peek > 0 && columns.count > 1 && uncappedTotal > areaWidth + 0.5 && !focusedFull
         let inset = peeking ? peek + gap : 0
         if peeking {
             let cap = max(100, (areaWidth - 2 * inset).rounded())
@@ -56,7 +59,6 @@ enum StripLayout {
         }
         let total = max(0, x - gap)
 
-        let fi = min(max(focusedIndex, 0), columns.count - 1)
         let fx = xs[fi], fw = widths[fi]
         // Room to keep free for a neighbour's peek; none at the ends of the strip.
         let leftInset = fi > 0 ? inset : 0

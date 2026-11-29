@@ -15,6 +15,7 @@ enum Action: String, CaseIterable, Codable, Identifiable {
     case focusColumn6, focusColumn7, focusColumn8, focusColumn9
     case moveLeft, moveRight, moveUp, moveDown
     case sendToNextDisplay
+    case cycleFloating
 
     // Window manager – size
     case cycleWidth, fullWidth, center
@@ -42,7 +43,7 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         case .focusLeft, .focusRight, .focusUp, .focusDown, .focusFirst, .focusLast,
              .focusColumn1, .focusColumn2, .focusColumn3, .focusColumn4, .focusColumn5,
              .focusColumn6, .focusColumn7, .focusColumn8, .focusColumn9,
-             .moveLeft, .moveRight, .moveUp, .moveDown, .sendToNextDisplay: return .navigate
+             .moveLeft, .moveRight, .moveUp, .moveDown, .sendToNextDisplay, .cycleFloating: return .navigate
         case .cycleWidth, .fullWidth, .center, .wider, .narrower, .taller, .shorter,
              .equalizeHeights: return .size
         case .stackIntoLeft, .stackIntoRight, .popOutLeft, .popOutRight, .toggleTabbed,
@@ -78,6 +79,7 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         case .moveUp: return "Move up (in stack)"
         case .moveDown: return "Move down (in stack)"
         case .sendToNextDisplay: return "Send window to next display"
+        case .cycleFloating: return "Focus next floating window"
         case .cycleWidth: return "Cycle width"
         case .fullWidth: return "Full width"
         case .center: return "Centre column"
@@ -140,11 +142,12 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         case .moveUp: return KeyCombo(kVK_UpArrow, cos)
         case .moveDown: return KeyCombo(kVK_DownArrow, cos)
         case .sendToNextDisplay: return KeyCombo(kVK_ANSI_N, co)
+        case .cycleFloating: return KeyCombo(kVK_ANSI_Grave, co)
         case .cycleWidth: return KeyCombo(kVK_ANSI_R, co)
         case .fullWidth: return KeyCombo(kVK_ANSI_F, co)
         case .center: return KeyCombo(kVK_ANSI_C, co)
-        case .wider: return KeyCombo(kVK_ANSI_Equal, co)
-        case .narrower: return KeyCombo(kVK_ANSI_Minus, co)
+        // Free resizing is off for now: only the preset widths (cycleWidth) are allowed.
+        case .wider, .narrower: return nil
         case .taller: return KeyCombo(kVK_ANSI_Equal, cos)
         case .shorter: return KeyCombo(kVK_ANSI_Minus, cos)
         case .equalizeHeights: return KeyCombo(kVK_ANSI_0, co)

@@ -10,6 +10,8 @@ final class ManagedWindow {
     var heightWeight: CGFloat = 1
     /// Last frame we applied (AX coordinates). Used to skip redundant moves.
     var appliedFrame: CGRect?
+    /// Frame last read from the window itself (nil after a new target is applied).
+    var actualFrame: CGRect?
     /// Whether the window is currently pushed off-screen.
     var isParked = false
     /// Where the window sits on its strip's belt (AX coordinates), whether or

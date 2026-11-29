@@ -117,7 +117,7 @@ final class AppSettings: ObservableObject {
             Keys.hintAllWindows: true,
             Keys.moveMouse: true,
             Keys.wmEnabled: false,
-            Keys.widthPresets: [0.33, 0.5, 0.66, 1.0],
+            Keys.widthPresets: [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0],
             Keys.defaultWidth: 0.5,
             Keys.gap: 10.0,
             Keys.outerGap: 10.0,
@@ -138,7 +138,7 @@ final class AppSettings: ObservableObject {
         hintAllWindows = d.bool(forKey: Keys.hintAllWindows)
         moveMouseWithDisplayFocus = d.bool(forKey: Keys.moveMouse)
         windowManagerEnabled = d.bool(forKey: Keys.wmEnabled)
-        widthPresets = (d.array(forKey: Keys.widthPresets) as? [Double]) ?? [0.33, 0.5, 0.66, 1.0]
+        widthPresets = (d.array(forKey: Keys.widthPresets) as? [Double]) ?? [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0]
         defaultWidth = d.double(forKey: Keys.defaultWidth)
         gap = d.double(forKey: Keys.gap)
         outerGap = d.double(forKey: Keys.outerGap)

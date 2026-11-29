@@ -214,15 +214,15 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(single.widths, [1000], "a lone full-width window still fills the screen")
     }
 
-    func testFullWidthColumnLeavesPeekOnBothSides() {
+    func testFocusedFullWidthColumnFillsAreaWithoutPeek() {
         let cols = [Spec(fraction: 0.5, isFullWidth: false), Spec(fraction: 0.5, isFullWidth: true), Spec(fraction: 0.5, isFullWidth: false)]
         for mode in AppSettings.CenterMode.allCases {
             let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0, areaWidth: 1000, gap: 10,
                                         centerMode: mode, centerRequested: false, peek: 50)
-            XCTAssertEqual(r.widths[1], 880, "capped to area − 2 × (peek + gap)")
-            XCTAssertEqual(r.xs[1] - r.scroll, 60, accuracy: 0.5, "\(mode)")
-            XCTAssertEqual(visibleWidth(r, 0, area: 1000), 50, accuracy: 0.5, "left neighbour peeks (\(mode))")
-            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 50, accuracy: 0.5, "right neighbour peeks (\(mode))")
+            XCTAssertEqual(r.widths[1], 1000, "fills the area edge to edge (\(mode))")
+            XCTAssertEqual(r.xs[1] - r.scroll, 0, accuracy: 0.5, "\(mode)")
+            XCTAssertEqual(visibleWidth(r, 0, area: 1000), 0, accuracy: 0.5, "no left peek (\(mode))")
+            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 0, accuracy: 0.5, "no right peek (\(mode))")
         }
     }
 
@@ -235,6 +235,8 @@ final class StripLayoutTests: XCTestCase {
                                         gap: 10, centerMode: .never, centerRequested: false, peek: 50)
             scroll = r.scroll
             XCTAssertEqual(visibleWidth(r, fi, area: 1000), r.widths[fi], accuracy: 0.5, "focused \(fi) fully visible")
+            // A focused full-width column fills the area: no neighbours peek.
+            if cols[fi].isFullWidth || cols[fi].fraction >= 0.999 { continue }
             if fi > 0 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi - 1, area: 1000), 49.5, "left of \(fi)") }
             if fi < cols.count - 1 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi + 1, area: 1000), 49.5, "right of \(fi)") }
         }

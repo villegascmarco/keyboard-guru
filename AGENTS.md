@@ -2,7 +2,7 @@
 
 This file provides guidance to coding agents (Claude Code, Codex, Cursor and others) when working with code in this repository.
 
-Keyboard Guru is a macOS 14+ menu-bar app (SwiftUI `MenuBarExtra`, `LSUIElement`, no sandbox) with two features: **hint mode** (labels over every clickable element; type a label to click it) and a **scrolling, column-based tiling window manager**. No third-party dependencies; plain Xcode project.
+Keyboard Guru is a macOS 14+ menu-bar app (SwiftUI `MenuBarExtra`, `LSUIElement`, no sandbox) with two features: **hint mode** (labels over every clickable element; type a label to click it) and a **scrolling, column-based tiling window manager**.
 
 ## Build & test
 
@@ -39,13 +39,10 @@ Tests are hosted inside the app; `AppDelegate.isRunningTests` skips `AppControll
 **Coordinates.** AX/CG use a top-left origin on the primary display; Cocoa uses bottom-left. Convert with `Geometry` in `Core/AX.swift`. `ManagedWindow` frames are in AX coordinates. `AX.swift` also uses the private `_AXUIElementGetWindow` to map AX elements to `CGWindowID`.
 
 **Window manager** (`WindowManager/`):
-- Model (`Model.swift`): one `Strip` per display → `Column`s (a width fraction, full width, stacked or tabbed) → `ManagedWindow`s. Floating windows are kept in a separate set and never tiled.
 - `StripLayout` is pure geometry (column widths, scroll offset, place vs. park-left/right, peek at neighbours). Keep it free of AX/AppKit so it stays unit-testable. Behaviour changes to layout belong here and in `WindowManagerLogicTests`.
 - `WindowManager.swift` is the orchestrator. It discovers windows (`reconcile`, triggered by workspace notifications plus a 2 s timer), runs AX observers per app, lays out strips, parks off-screen columns at the display edge, snaps back windows the user moved or resized (debounced, then gives up if the app refuses the frame), and drives decorations.
 - Motion has two paths. `SlideTransition` gives the carousel effect: it snapshots windows (`WindowSnapshotter`, ScreenCaptureKit, needs Screen Recording), animates the snapshots in an overlay with Core Animation, then drops the real windows at their final frames. Real AX moves are too slow and can't be clipped to one display. `WindowAnimator` is the fallback that animates real window positions only (size is set once up front). Each window's `beltFrame` (its spot on the strip, on screen or not) is what slides diff against.
 - `Overlays.swift` holds the click-through panels: focus border, dimming of inactive windows, tab bars, the strip indicator map, and peek cards (ghost cards for neighbouring columns).
 - The user runs three displays side by side (left and right of the main one), so a window parked "off the edge" can land on an adjacent display. Peeks are done with overlays rather than real off-screen windows for that reason.
-
-**Hints** (`Hints/`): `HintScanner` walks the AX tree for clickable elements, `HintLabeler` produces equal-length (prefix-free) labels, `HintOverlay` draws them, and `KeyTap` captures keys without stealing focus. Modifier on the final key: none = click, ⇧ = right-click, ⌥ = move pointer, ⌘ = double-click.
 
 **Settings** (`AppSettings`): an `ObservableObject` backed by UserDefaults. Changes apply live, and the WM re-lays out on any settings change (debounced).

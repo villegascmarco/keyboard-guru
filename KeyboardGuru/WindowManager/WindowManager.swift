@@ -933,7 +933,9 @@ final class WindowManager {
         case .cycleFloating:
             cycleFloating(near: strip)
 
-        default:
+        // App-level actions, handled by AppController.perform. No `default:` here,
+        // so a new Action that nobody handles fails to compile.
+        case .showHints, .focusNextDisplay, .focusPreviousDisplay, .toggleWindowManager:
             break
         }
     }

@@ -17,6 +17,11 @@ final class ManagedWindow {
     /// Where the window sits on its strip's belt (AX coordinates), whether or
     /// not it is on screen. Nil for hidden tabs. Drives carousel slides.
     var beltFrame: CGRect?
+    /// Width the strip last asked this window's column for (before overrides).
+    var requestedWidth: CGFloat?
+    /// The app kept another width when asked for `requested`; the strip lays the
+    /// column out at the kept width so neighbours start where the window ends.
+    var widthOverride: StripLayout.WidthOverride?
 
     init(id: CGWindowID, element: AXUIElement, pid: pid_t) {
         self.id = id

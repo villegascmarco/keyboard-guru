@@ -2,15 +2,29 @@ import CoreGraphics
 
 /// Pure geometry for the scrolling strip. No AX / AppKit state, so it can be unit tested.
 enum StripLayout {
+    /// A window that would not take the width we asked for: `actual` is what
+    /// it kept when asked for `requested` (min/max sizes, cell rounding).
+    struct WidthOverride: Equatable {
+        var requested: CGFloat
+        var actual: CGFloat
+    }
+
     struct ColumnSpec {
         var fraction: CGFloat
         var isFullWidth: Bool
+        /// Widths the column's windows refused. When the column would ask for
+        /// `requested` again, it is laid out at `actual` instead, so the next
+        /// column starts where this one really ends.
+        var overrides: [WidthOverride] = []
     }
 
     struct Result {
         /// Column left offsets within the strip.
         var xs: [CGFloat]
+        /// Widths the columns occupy (what windows really take).
         var widths: [CGFloat]
+        /// Widths the strip asked for before overrides; the key for `WidthOverride.requested`.
+        var requested: [CGFloat]
         /// Total strip width (without trailing gap).
         var total: CGFloat
         /// New viewport offset.
@@ -37,11 +51,12 @@ enum StripLayout {
     static func compute(columns: [ColumnSpec], focusedIndex: Int, currentScroll: CGFloat,
                         areaWidth: CGFloat, gap: CGFloat, centerMode: AppSettings.CenterMode,
                         centerRequested: Bool, peek: CGFloat = 0) -> Result {
-        guard !columns.isEmpty else { return Result(xs: [], widths: [], total: 0, scroll: 0) }
-        var widths = columns.map {
+        guard !columns.isEmpty else { return Result(xs: [], widths: [], requested: [], total: 0, scroll: 0) }
+        var requested = columns.map {
             columnWidth(fraction: $0.fraction, isFullWidth: $0.isFullWidth, areaWidth: areaWidth, gap: gap)
         }
-        let uncappedTotal = widths.reduce(0, +) + gap * CGFloat(widths.count - 1)
+        let uncapped = effectiveWidths(requested, columns)
+        let uncappedTotal = uncapped.reduce(0, +) + gap * CGFloat(uncapped.count - 1)
         let fi = min(max(focusedIndex, 0), columns.count - 1)
         // A full-width focused column fills the area edge to edge: no peek at all.
         let focusedFull = columns[fi].isFullWidth || columns[fi].fraction >= 0.999
@@ -49,8 +64,9 @@ enum StripLayout {
         let inset = peeking ? peek + gap : 0
         if peeking {
             let cap = max(100, (areaWidth - 2 * inset).rounded())
-            widths = widths.map { min($0, cap) }
+            requested = requested.map { min($0, cap) }
         }
+        let widths = effectiveWidths(requested, columns)
         var xs: [CGFloat] = []
         var x: CGFloat = 0
         for w in widths {
@@ -74,7 +90,16 @@ enum StripLayout {
         if centerMode == .never || total <= areaWidth {
             scroll = min(max(scroll, 0), max(0, total - areaWidth))
         }
-        return Result(xs: xs, widths: widths, total: total, scroll: scroll)
+        return Result(xs: xs, widths: widths, requested: requested, total: total, scroll: scroll)
+    }
+
+    /// The width each column really occupies: the widest width its windows kept
+    /// when asked for exactly this requested width, else the requested width.
+    private static func effectiveWidths(_ requested: [CGFloat], _ columns: [ColumnSpec]) -> [CGFloat] {
+        zip(requested, columns).map { width, column in
+            let kept = column.overrides.filter { abs($0.requested - width) < 1 }.map(\.actual)
+            return kept.max() ?? width
+        }
     }
 
     /// Whether a column rect (AX coordinates) is laid out normally or parked off-screen.

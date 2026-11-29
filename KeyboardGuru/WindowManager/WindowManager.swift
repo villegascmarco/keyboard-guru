@@ -396,10 +396,12 @@ final class WindowManager {
             state.accepted = actual
             state.attempts = 0
             state.lastActual = nil
+            if learnWidth(of: window, actual: actual, target: target) { return }
         } else if state.attempts >= maxSnapAttempts {
             state.accepted = actual
             state.attempts = 0
             state.lastActual = nil
+            if learnWidth(of: window, actual: actual, target: target) { return }
         } else {
             state.attempts += 1
             state.lastActual = actual
@@ -411,6 +413,21 @@ final class WindowManager {
             return
         }
         if previous.map({ !close($0, actual) }) ?? !close(target, actual) { updateDecorations() }
+    }
+
+    /// The app kept a different width than the one we asked for. Remember it so the
+    /// strip lays the column out at the width the window really has (neighbours start
+    /// where it ends instead of underneath it), then lay the strip out again.
+    /// Returns true if a new layout was started.
+    private func learnWidth(of window: ManagedWindow, actual: CGRect, target: CGRect) -> Bool {
+        guard abs(actual.width - target.width) > snapTolerance, let requested = window.requestedWidth,
+              let strip = strip(containing: window.id) else { return false }
+        let learned = StripLayout.WidthOverride(requested: requested, actual: actual.width.rounded())
+        guard window.widthOverride != learned else { return false }
+        window.widthOverride = learned
+        Log.write("width: window \(window.id) kept \(Int(learned.actual)) when asked for \(Int(requested))")
+        layout(strip)
+        return true
     }
 
     /// Called when the user focuses a window by any means (click, ⌘-Tab…).
@@ -456,7 +473,10 @@ final class WindowManager {
 
         // Column widths, offsets and scroll (pure math, see StripLayout).
         let result = StripLayout.compute(
-            columns: strip.columns.map { StripLayout.ColumnSpec(fraction: $0.widthFraction, isFullWidth: $0.isFullWidth) },
+            columns: strip.columns.map {
+                StripLayout.ColumnSpec(fraction: $0.widthFraction, isFullWidth: $0.isFullWidth,
+                                       overrides: $0.windows.compactMap(\.widthOverride))
+            },
             focusedIndex: strip.focusedIndex, currentScroll: strip.scroll, areaWidth: area.width, gap: gap,
             centerMode: settings.centerMode, centerRequested: strip.centerRequested,
             peek: (area.width * CGFloat(min(max(settings.peekFraction, 0), 0.25))).rounded())
@@ -469,7 +489,7 @@ final class WindowManager {
 
         for (i, column) in strip.columns.enumerated() {
             let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
-            column.windows.forEach { $0.beltFrame = nil }
+            column.windows.forEach { $0.beltFrame = nil; $0.requestedWidth = result.requested[i] }
             for (window, frame) in beltFrames(of: column, in: rect) { window.beltFrame = frame }
             var placement = StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens)
             if focusedFull, i != strip.focusedIndex { placement = .park(i < strip.focusedIndex ? .left : .right) }

@@ -250,6 +250,53 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(last.scroll, last.total - 1000, accuracy: 0.5)
     }
 
+    // MARK: Windows that keep their own width
+
+    func testNextColumnStartsWhereAWiderWindowEnds() {
+        // The middle window would not shrink to 495 and kept 700.
+        var cols = specs([0.5, 0.5, 0.5])
+        cols[1].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 0, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.requested, [495, 495, 495])
+        XCTAssertEqual(r.widths, [495, 700, 495])
+        XCTAssertEqual(r.xs, [0, 505, 1215])
+        XCTAssertEqual(r.total, 1710)
+    }
+
+    func testLastColumnFlushRightBesideAWiderWindow() {
+        // Focusing the last column scrolls far enough that the wide window ends
+        // one gap before it, instead of sitting underneath it.
+        var cols = specs([0.5, 0.5])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        let firstEnd = r.xs[0] + r.widths[0] - r.scroll
+        let lastStart = r.xs[1] - r.scroll
+        XCTAssertEqual(lastStart - firstEnd, 10)
+        XCTAssertEqual(lastStart + r.widths[1], 1000, "last column flush with the right edge")
+    }
+
+    func testOverrideForAnotherWidthIsIgnored() {
+        // Learned at 495; after switching the column to a 0.75 preset it asks for a
+        // new width, and the app gets to try that one.
+        var cols = specs([0.75])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 0, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.widths, [748])
+    }
+
+    func testWiderWindowCanMakeTheStripOverflow() {
+        // Two halves fit, but one keeps 700: the strip now overflows and scrolls.
+        var cols = specs([0.5, 0.5])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.total, 1205)
+        XCTAssertEqual(r.scroll, 205)
+    }
+
     func testEmptyStrip() {
         let r = StripLayout.compute(columns: [], focusedIndex: 0, currentScroll: 123, areaWidth: 1000, gap: 10,
                                     centerMode: .always, centerRequested: true)

@@ -17,6 +17,9 @@ final class WindowManager {
     private var observedWindows = Set<CGWindowID>()
     /// Per-window bookkeeping for snapping back manual moves/resizes.
     private var snapStates: [CGWindowID: SnapState] = [:]
+    /// Windows that left the strip but still exist (fullscreen, minimised, hidden),
+    /// with where and how wide their column was, so they return unchanged.
+    private var departed: [CGWindowID: (element: AXUIElement, display: CGDirectDisplayID, memory: Strip.ColumnMemory)] = [:]
     private var workspaceTokens: [NSObjectProtocol] = []
     private var cancellables = Set<AnyCancellable>()
     private var reconcileTimer: Timer?
@@ -138,6 +141,7 @@ final class WindowManager {
         }
         observers.removeAll()
         observedWindows.removeAll()
+        departed.removeAll()
         snapStates.values.forEach { $0.pending?.cancel() }
         snapStates.removeAll()
 
@@ -252,10 +256,19 @@ final class WindowManager {
         // Remove windows that closed, minimised, went fullscreen or left this Space.
         for strip in strips.values {
             for window in strip.allWindows where !liveIDs.contains(window.id) {
+                // Still alive (gone fullscreen, minimised, app hidden): remember its column.
+                if window.element.isAlive, let memory = strip.memory(of: window.id) {
+                    departed[window.id] = (window.element, strip.displayID, memory)
+                }
                 strip.remove(window.id)
                 observedWindows.remove(window.id)
                 changed = true
             }
+        }
+
+        // Forget windows that have since closed for good.
+        for (id, entry) in departed where !liveIDs.contains(id) && !entry.element.isAlive {
+            departed[id] = nil
         }
 
         let known = Set(strips.values.flatMap { $0.allWindows.map(\.id) })
@@ -269,6 +282,11 @@ final class WindowManager {
         for c in newOnes {
             let window = ManagedWindow(id: c.id, element: c.element, pid: c.pid)
             observeWindow(window)
+            if let back = departed.removeValue(forKey: c.id), let strip = strips[back.display] {
+                strip.restore(window, from: back.memory, isFocusedWindow: c.id == focusedID)
+                changed = true
+                continue
+            }
             let target: Strip?
             if initial {
                 target = NSScreen.screen(containingAX: c.frame).flatMap { strips[$0.displayID] }

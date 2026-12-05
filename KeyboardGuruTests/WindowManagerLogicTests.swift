@@ -97,6 +97,91 @@ final class StripModelTests: XCTestCase {
         XCTAssertEqual(column.active?.id, 2)
     }
 
+    // MARK: Windows that leave and come back (fullscreen video, minimise, hide)
+
+    func testReturningWindowKeepsWidthAndPlace() {
+        let s = strip([[1], [2], [3]])
+        s.columns[1].widthFraction = 2.0 / 3.0
+        s.focusedIndex = 1
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+
+        s.restore(window(2), from: memory, isFocusedWindow: true)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [1, 2, 3])
+        XCTAssertEqual(s.columns[1].widthFraction, 2.0 / 3.0, accuracy: 0.0001, "not reset to the default width")
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 2)
+    }
+
+    func testReturningFirstColumnGoesBackFirst() {
+        let s = strip([[1], [2]])
+        s.columns[0].isFullWidth = true
+        let memory = s.memory(of: 1)!
+        s.remove(1)
+        s.focusedIndex = 0
+
+        s.restore(window(1), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [1, 2])
+        XCTAssertTrue(s.columns[0].isFullWidth)
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 2, "focus stays on the same window")
+    }
+
+    func testReturningWindowWhoseNeighbourClosedOpensBesideFocus() {
+        let s = strip([[1], [2], [3]])
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+        s.remove(1)
+        s.focusedIndex = 0
+
+        s.restore(window(2), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [3, 2])
+        XCTAssertEqual(s.columns[1].widthFraction, memory.widthFraction)
+    }
+
+    func testReturningWindowRejoinsItsStackAtItsRow() {
+        let s = strip([[1], [2, 3, 4]])
+        s.columns[1].activeIndex = 2 // window 4 active
+        s.columns[1].windows[1].heightWeight = 2
+        let memory = s.memory(of: 3)!
+        s.remove(3)
+
+        s.restore(window(3), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.count, 2, "no extra column")
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3, 4])
+        XCTAssertEqual(s.columns[1].active?.id, 4, "the same window stays active")
+        XCTAssertEqual(s.columns[1].windows[1].heightWeight, 2)
+    }
+
+    func testFocusedReturningWindowBecomesActiveInStack() {
+        let s = strip([[1], [2, 3]])
+        s.focusedIndex = 0
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+
+        s.restore(window(2), from: memory, isFocusedWindow: true)
+
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3], "goes back on top")
+        XCTAssertEqual(s.columns[1].active?.id, 2)
+        XCTAssertEqual(s.focusedIndex, 1)
+    }
+
+    func testWholeStackLeavingComesBackTogether() {
+        let s = strip([[1], [2, 3]])
+        let m2 = s.memory(of: 2)!
+        s.remove(2)
+        let m3 = s.memory(of: 3)!
+        s.remove(3)
+
+        s.restore(window(3), from: m3, isFocusedWindow: false)
+        s.restore(window(2), from: m2, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.count, 2)
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3])
+    }
+
     func testRemoveUnknownIsNoop() {
         let s = strip([[1]])
         XCTAssertNil(s.remove(42))

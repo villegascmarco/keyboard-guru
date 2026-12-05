@@ -43,6 +43,13 @@ extension AXUIElement {
         return value as? T
     }
 
+    /// False once the element is destroyed (window closed, app quit). Windows in
+    /// fullscreen, minimised or in another Space are still alive.
+    var isAlive: Bool {
+        var value: CFTypeRef?
+        return AXUIElementCopyAttributeValue(self, kAXRoleAttribute as CFString, &value) == .success
+    }
+
     /// Fetch several attributes in one IPC round-trip. Missing values come back as nil.
     func attributes(_ names: [String]) -> [Any?] {
         var values: CFArray?

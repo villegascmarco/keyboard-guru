@@ -26,7 +26,7 @@ Tests are hosted inside the app; `AppDelegate.isRunningTests` skips `AppControll
 - Never run two KeyboardGuru instances at once (the user may have their own build running).
 - Quit the app gracefully (`osascript -e 'quit app "KeyboardGuru"'`), never `kill`. SIGTERM skips `WindowManager.stop()`, leaving parked windows off-screen, and the next launch drags them onto the main strip.
 - User key bindings live in UserDefaults (`defaults export com.villegas.KeyboardGuru -`, key `bindings`) and may differ from the defaults in `Action.defaultCombo`.
-- Debug timing log: `~/Library/Logs/KeyboardGuru.log` (`Log`).
+- Debug timing log: `~/Library/Logs/KeyboardGuru.log` (`Log`). At 2 MB it rolls over to `KeyboardGuru.old.log`, so older lines may be there.
 - To see a visual behaviour (animations, snapping, overlays), record it: `scripts/record-repro.sh [-d display] [-s seconds] [-f fps] -- <trigger command>` records the screen, runs the trigger (e.g. an `osascript` keystroke), and writes timestamped PNG frames plus the log lines from that window to a temp dir. View the frames in order. Run with `-h` for options. Needs Screen Recording permission for the terminal.
 
 ## Architecture

@@ -281,59 +281,50 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(r.scroll, r.xs[1])
     }
 
-    // MARK: Neighbour peek
+    // MARK: Neighbours (no reserved peek)
 
     /// Visible width of column `i` inside the viewport.
     private func visibleWidth(_ r: StripLayout.Result, _ i: Int, area: CGFloat) -> CGFloat {
         max(0, min(r.xs[i] + r.widths[i], r.scroll + area) - max(r.xs[i], r.scroll))
     }
 
-    func testPeekDoesNothingWhenEverythingFits() {
-        let r = StripLayout.compute(columns: specs([0.5, 0.5]), focusedIndex: 1, currentScroll: 0, areaWidth: 1000,
-                                    gap: 10, centerMode: .never, centerRequested: false, peek: 50)
-        XCTAssertEqual(r.widths, [495, 495])
+    func testTwoColumnsThatFillTheScreenStayFullyVisibleWithAThirdBeyond() {
+        // Presets 2/3 + 1/3 fill the screen exactly; a third column must not steal any of it.
+        let cols = specs([2.0 / 3.0, 1.0 / 3.0, 0.5])
+        for fi in [0, 1] {
+            let r = StripLayout.compute(columns: cols, focusedIndex: fi, currentScroll: 0, areaWidth: 1000,
+                                        gap: 10, centerMode: .never, centerRequested: false)
+            XCTAssertEqual(r.scroll, 0, "focused \(fi)")
+            XCTAssertEqual(visibleWidth(r, 0, area: 1000), r.widths[0], accuracy: 0.5, "2/3 fully visible (focused \(fi))")
+            XCTAssertEqual(visibleWidth(r, 1, area: 1000), r.widths[1], accuracy: 0.5, "1/3 fully visible (focused \(fi))")
+            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 0, accuracy: 0.5, "third column off screen (focused \(fi))")
+        }
+    }
+
+    func testLeftoverSpaceShowsTheNextColumn() {
+        // Presets 1/3 + 1/3 leave a third of the screen free, where the third column starts.
+        let r = StripLayout.compute(columns: specs([1.0 / 3.0, 1.0 / 3.0, 0.5]), focusedIndex: 1, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
         XCTAssertEqual(r.scroll, 0)
-        let single = StripLayout.compute(columns: [Spec(fraction: 0.5, isFullWidth: true)], focusedIndex: 0,
-                                         currentScroll: 0, areaWidth: 1000, gap: 10, centerMode: .never,
-                                         centerRequested: false, peek: 50)
-        XCTAssertEqual(single.widths, [1000], "a lone full-width window still fills the screen")
+        XCTAssertEqual(r.widths[2], 495, "the third column keeps its own width; nothing is capped")
+        XCTAssertGreaterThan(visibleWidth(r, 2, area: 1000), 50)
     }
 
-    func testFocusedFullWidthColumnFillsAreaWithoutPeek() {
-        let cols = [Spec(fraction: 0.5, isFullWidth: false), Spec(fraction: 0.5, isFullWidth: true), Spec(fraction: 0.5, isFullWidth: false)]
-        for mode in AppSettings.CenterMode.allCases {
-            let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0, areaWidth: 1000, gap: 10,
-                                        centerMode: mode, centerRequested: false, peek: 50)
-            XCTAssertEqual(r.widths[1], 1000, "fills the area edge to edge (\(mode))")
-            XCTAssertEqual(r.xs[1] - r.scroll, 0, accuracy: 0.5, "\(mode)")
-            XCTAssertEqual(visibleWidth(r, 0, area: 1000), 0, accuracy: 0.5, "no left peek (\(mode))")
-            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 0, accuracy: 0.5, "no right peek (\(mode))")
-        }
-    }
-
-    func testEveryFocusPositionShowsItsNeighbours() {
-        let cols = specs([0.5, 0.5, 1.0, 0.66, 0.5, 0.33])
-        var scroll: CGFloat = 0
-        // Walk right then left like repeated Focus right / Focus left.
-        for fi in Array(0..<cols.count) + Array((0..<cols.count).reversed()) {
-            let r = StripLayout.compute(columns: cols, focusedIndex: fi, currentScroll: scroll, areaWidth: 1000,
-                                        gap: 10, centerMode: .never, centerRequested: false, peek: 50)
-            scroll = r.scroll
-            XCTAssertEqual(visibleWidth(r, fi, area: 1000), r.widths[fi], accuracy: 0.5, "focused \(fi) fully visible")
-            // A focused full-width column fills the area: no neighbours peek.
-            if cols[fi].isFullWidth || cols[fi].fraction >= 0.999 { continue }
-            if fi > 0 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi - 1, area: 1000), 49.5, "left of \(fi)") }
-            if fi < cols.count - 1 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi + 1, area: 1000), 49.5, "right of \(fi)") }
-        }
+    func testFocusingAColumnScrollsOnlyAsFarAsNeeded() {
+        let cols = specs([2.0 / 3.0, 1.0 / 3.0, 0.5])
+        let r = StripLayout.compute(columns: cols, focusedIndex: 2, currentScroll: 0, areaWidth: 1000,
+                                    gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.scroll, r.xs[2] + r.widths[2] - 1000, accuracy: 0.5, "flush right, no extra margin")
+        XCTAssertEqual(r.widths, [663, 327, 495], "preset widths are kept, not capped")
     }
 
     func testEndsOfStripStayFlush() {
         let cols = specs([1.0, 1.0, 1.0])
         let first = StripLayout.compute(columns: cols, focusedIndex: 0, currentScroll: 0, areaWidth: 1000, gap: 10,
-                                        centerMode: .never, centerRequested: false, peek: 50)
+                                        centerMode: .never, centerRequested: false)
         XCTAssertEqual(first.scroll, 0)
         let last = StripLayout.compute(columns: cols, focusedIndex: 2, currentScroll: 0, areaWidth: 1000, gap: 10,
-                                       centerMode: .never, centerRequested: false, peek: 50)
+                                       centerMode: .never, centerRequested: false)
         XCTAssertEqual(last.scroll, last.total - 1000, accuracy: 0.5)
     }
 

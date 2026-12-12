@@ -44,28 +44,16 @@ enum StripLayout {
         return max(100, ((areaWidth + gap) * f - gap).rounded())
     }
 
-    /// - peek: when the strip overflows the screen, how much (points) of each neighbouring
-    ///   column must stay visible beside the focused one, so you can see what Focus left /
-    ///   Focus right would land on. Columns are capped so they leave room for that peek
-    ///   (plus a gap) on both sides. Strips that fit on screen are unaffected.
+    /// Columns keep the widths they ask for: no room is reserved for neighbours. A
+    /// neighbour shows only when it happens to fit in the space the others leave.
     static func compute(columns: [ColumnSpec], focusedIndex: Int, currentScroll: CGFloat,
                         areaWidth: CGFloat, gap: CGFloat, centerMode: AppSettings.CenterMode,
-                        centerRequested: Bool, peek: CGFloat = 0) -> Result {
+                        centerRequested: Bool) -> Result {
         guard !columns.isEmpty else { return Result(xs: [], widths: [], requested: [], total: 0, scroll: 0) }
-        var requested = columns.map {
+        let requested = columns.map {
             columnWidth(fraction: $0.fraction, isFullWidth: $0.isFullWidth, areaWidth: areaWidth, gap: gap)
         }
-        let uncapped = effectiveWidths(requested, columns)
-        let uncappedTotal = uncapped.reduce(0, +) + gap * CGFloat(uncapped.count - 1)
         let fi = min(max(focusedIndex, 0), columns.count - 1)
-        // A full-width focused column fills the area edge to edge: no peek at all.
-        let focusedFull = columns[fi].isFullWidth || columns[fi].fraction >= 0.999
-        let peeking = peek > 0 && columns.count > 1 && uncappedTotal > areaWidth + 0.5 && !focusedFull
-        let inset = peeking ? peek + gap : 0
-        if peeking {
-            let cap = max(100, (areaWidth - 2 * inset).rounded())
-            requested = requested.map { min($0, cap) }
-        }
         let widths = effectiveWidths(requested, columns)
         var xs: [CGFloat] = []
         var x: CGFloat = 0
@@ -76,16 +64,13 @@ enum StripLayout {
         let total = max(0, x - gap)
 
         let fx = xs[fi], fw = widths[fi]
-        // Room to keep free for a neighbour's peek; none at the ends of the strip.
-        let leftInset = fi > 0 ? inset : 0
-        let rightInset = fi < columns.count - 1 ? inset : 0
         let centered = fx + fw / 2 - areaWidth / 2
         var scroll = currentScroll
         if centerRequested || centerMode == .always || (centerMode == .onOverflow && total > areaWidth) {
             scroll = centered
         } else {
-            if fx - leftInset < scroll { scroll = fx - leftInset }
-            if fx + fw + rightInset > scroll + areaWidth { scroll = fx + fw + rightInset - areaWidth }
+            if fx < scroll { scroll = fx }
+            if fx + fw > scroll + areaWidth { scroll = fx + fw - areaWidth }
         }
         if centerMode == .never || total <= areaWidth {
             scroll = min(max(scroll, 0), max(0, total - areaWidth))

@@ -1,19 +1,5 @@
 import AppKit
 
-func makeOverlayPanel(level: NSWindow.Level, clickThrough: Bool) -> NSPanel {
-    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-                        backing: .buffered, defer: false)
-    panel.isOpaque = false
-    panel.backgroundColor = .clear
-    panel.hasShadow = false
-    panel.ignoresMouseEvents = clickThrough
-    panel.level = level
-    panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-    panel.isReleasedWhenClosed = false
-    panel.hidesOnDeactivate = false
-    return panel
-}
-
 // MARK: - Focus border
 
 final class FocusBorder {

@@ -16,6 +16,8 @@ final class AppController: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
     private var trustTimer: Timer?
+    /// While a new shortcut is being recorded none of ours are registered, so the keys reach the recorder.
+    private var shortcutsSuspended = false
 
     private init() {
         hints = HintController(settings: settings)
@@ -23,6 +25,7 @@ final class AppController: ObservableObject {
     }
 
     func launch() {
+        AX.limitMessagingTimeout()
         registerShortcuts()
         settings.$bindings
             .dropFirst()
@@ -36,6 +39,11 @@ final class AppController: ObservableObject {
             self?.refreshTrust()
         }
         refreshTrust()
+    }
+
+    /// Puts parked windows back on screen before the app quits.
+    func shutdown() {
+        windowManager.stop()
     }
 
     private func refreshTrust() {
@@ -74,6 +82,7 @@ final class AppController: ObservableObject {
     func registerShortcuts() {
         let center = HotKeyCenter.shared
         center.unregisterAll()
+        guard !shortcutsSuspended else { return }
         var failed: [Action] = []
         var used = Set<KeyCombo>()
         for action in Action.allCases {
@@ -88,11 +97,22 @@ final class AppController: ObservableObject {
         failedShortcuts = failed
     }
 
+    /// Releases every shortcut so a new one can be recorded, until `resumeShortcuts()`.
+    func suspendShortcuts() {
+        shortcutsSuspended = true
+        registerShortcuts()
+    }
+
+    func resumeShortcuts() {
+        shortcutsSuspended = false
+        registerShortcuts()
+    }
+
     func perform(_ action: Action) {
         switch action {
         case .showHints: hints.toggle()
-        case .focusNextDisplay: DisplayFocus.focus(offset: 1)
-        case .focusPreviousDisplay: DisplayFocus.focus(offset: -1)
+        case .focusNextDisplay: DisplayFocus.focus(offset: 1, moveMouse: settings.moveMouseWithDisplayFocus)
+        case .focusPreviousDisplay: DisplayFocus.focus(offset: -1, moveMouse: settings.moveMouseWithDisplayFocus)
         case .toggleWindowManager: setWindowManager(enabled: !windowManager.isRunning)
         default: windowManager.perform(action)
         }
@@ -106,7 +126,7 @@ final class AppController: ObservableObject {
             do {
                 if newValue { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             } catch {
-                NSLog("KeyboardGuru: launch at login failed: \(error)")
+                Log.write("launch at login: \(newValue ? "register" : "unregister") failed: \(error)")
             }
             objectWillChange.send()
         }

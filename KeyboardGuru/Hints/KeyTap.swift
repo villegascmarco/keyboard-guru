@@ -18,9 +18,7 @@ final class KeyTap {
         self.onKey = onKey
     }
 
-    var isActive: Bool { tap != nil }
-
-    @discardableResult
+    /// Returns false if the tap couldn't be created.
     func start() -> Bool {
         guard tap == nil else { return true }
         let mask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
@@ -32,7 +30,7 @@ final class KeyTap {
                                               let me = Unmanaged<KeyTap>.fromOpaque(refcon).takeUnretainedValue()
                                               return me.handle(type: type, event: event)
                                           }, userInfo: refcon) else {
-            NSLog("KeyboardGuru: failed to create event tap (Accessibility permission?)")
+            Log.write("hints: could not create the key tap")
             return false
         }
         self.tap = tap

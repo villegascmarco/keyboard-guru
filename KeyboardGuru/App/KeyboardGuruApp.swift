@@ -27,8 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Put parked windows back on screen.
         guard !Self.isRunningTests else { return }
-        AppController.shared.windowManager.stop()
+        AppController.shared.shutdown()
     }
 }

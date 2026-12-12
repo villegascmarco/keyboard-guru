@@ -2,6 +2,12 @@ import CoreGraphics
 
 /// Pure geometry for the scrolling strip. No AX / AppKit state, so it can be unit tested.
 enum StripLayout {
+    /// When the strip scrolls to put the focused column in the middle of the screen.
+    enum CenterMode: String, CaseIterable, Identifiable {
+        case never, onOverflow, always
+        var id: String { rawValue }
+    }
+
     /// A window that would not take the width we asked for: `actual` is what
     /// it kept when asked for `requested` (min/max sizes, cell rounding).
     struct WidthOverride: Equatable {
@@ -47,7 +53,7 @@ enum StripLayout {
     /// Columns keep the widths they ask for: no room is reserved for neighbours. A
     /// neighbour shows only when it happens to fit in the space the others leave.
     static func compute(columns: [ColumnSpec], focusedIndex: Int, currentScroll: CGFloat,
-                        areaWidth: CGFloat, gap: CGFloat, centerMode: AppSettings.CenterMode,
+                        areaWidth: CGFloat, gap: CGFloat, centerMode: CenterMode,
                         centerRequested: Bool) -> Result {
         guard !columns.isEmpty else { return Result(xs: [], widths: [], requested: [], total: 0, scroll: 0) }
         let requested = columns.map {

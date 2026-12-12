@@ -76,12 +76,19 @@ final class StripModelTests: XCTestCase {
         XCTAssertEqual(s.focusedIndex, 0)
     }
 
-    func testRemovingFocusedMiddleColumnFocusesLeftNeighbour() {
+    func testRemovingFocusedMiddleColumnFocusesTheColumnThatTakesItsPlace() {
         let s = strip([[1], [2], [3]])
         s.focusedIndex = 1
         s.remove(2)
         XCTAssertEqual(s.columns.count, 2)
-        XCTAssertTrue((0..<2).contains(s.focusedIndex))
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 3, "the right neighbour slides in and gets focus")
+    }
+
+    func testRemovingFocusedLastColumnFocusesLeftNeighbour() {
+        let s = strip([[1], [2], [3]])
+        s.focusedIndex = 2
+        s.remove(3)
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 2)
     }
 
     func testRemovingFromStackAdjustsActiveIndex() {

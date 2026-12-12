@@ -428,6 +428,29 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(StripLayout.placement(of: farRight, area: area, screenFrame: screen, otherScreens: []), .park(.right))
     }
 
+    func testParkedWindowKeepsItsColumnSizeWithOnlyThePeekShowing() {
+        // 1000: a window that kept more than its column asked for; the column carries that width.
+        for width in [485, 1000] as [CGFloat] {
+            let column = CGRect(x: -3000, y: 10, width: width, height: 780)
+            let left = StripLayout.parkedFrame(for: column, side: .left, screenFrame: screen, otherScreens: [])
+            XCTAssertEqual(left, CGRect(x: screen.minX + StripLayout.peek - width, y: 10, width: width, height: 780))
+            let right = StripLayout.parkedFrame(for: column, side: .right, screenFrame: screen, otherScreens: [])
+            XCTAssertEqual(right, CGRect(x: screen.maxX - StripLayout.peek, y: 10, width: width, height: 780))
+        }
+    }
+
+    func testParkingAvoidsNeighbouringDisplays() {
+        let column = CGRect(x: -2000, y: 10, width: 485, height: 780)
+        // Shorter than this screen, so there is room under its bottom corners.
+        let leftDisplay = CGRect(x: -1200, y: 0, width: 1200, height: 600)
+        let rightDisplay = CGRect(x: 1000, y: 0, width: 1200, height: 600)
+        let otherEdge = StripLayout.parkedFrame(for: column, side: .left, screenFrame: screen, otherScreens: [leftDisplay])
+        XCTAssertEqual(otherEdge.minX, screen.maxX - StripLayout.peek)
+        let tucked = StripLayout.parkedFrame(for: column, side: .left, screenFrame: screen,
+                                             otherScreens: [leftDisplay, rightDisplay])
+        XCTAssertEqual(tucked.origin, CGPoint(x: screen.maxX - 1, y: screen.maxY - 1))
+    }
+
     // MARK: Stacks
 
     func testStackHeightsFillColumn() {

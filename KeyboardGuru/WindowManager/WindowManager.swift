@@ -74,8 +74,6 @@ final class WindowManager {
     /// How long an app that didn't answer is left alone: every question costs a full AX timeout.
     private let busyBackoff: TimeInterval = 5
     private let maxObserverAttempts = 3
-    /// Width of the part of a parked window that stays visible.
-    private let peek: CGFloat = 8
     /// Room a tabbed column leaves above its window for the tab bar.
     private static let tabInset = TabBars.height + 4
 
@@ -585,7 +583,7 @@ final class WindowManager {
             case .place:
                 place(column, in: rect, screen: screen)
             case .park(let side):
-                column.windows.forEach { park($0, side: side, screen: screen, height: area.height, y: area.minY) }
+                column.windows.forEach { park($0, side: side, from: rect, screen: screen) }
             }
         }
         if decorate { updateDecorations() }
@@ -624,31 +622,20 @@ final class WindowManager {
     }
 
     private func place(_ column: Column, in rect: CGRect, screen: NSScreen) {
-        for (window, frame) in beltFrames(of: column, in: rect) { apply(frame, to: window) }
-        if column.isTabbed && column.windows.count > 1 {
-            for (i, window) in column.windows.enumerated() where i != column.activeIndex {
-                park(window, side: .right, screen: screen, height: rect.height - Self.tabInset,
-                     y: rect.minY + Self.tabInset)
-            }
+        let frames = beltFrames(of: column, in: rect)
+        for (window, frame) in frames { apply(frame, to: window) }
+        guard column.isTabbed, column.windows.count > 1, let tab = frames.first?.frame else { return }
+        // The other tabs wait off the right edge at the active tab's size.
+        for (i, window) in column.windows.enumerated() where i != column.activeIndex {
+            park(window, side: .right, from: tab, screen: screen)
         }
     }
 
-    /// Moves a window off-screen leaving a thin sliver at the edge. If another
-    /// display sits on that side, the window is tucked into a corner instead.
-    private func park(_ window: ManagedWindow, side: StripLayout.Side, screen: NSScreen, height: CGFloat, y: CGFloat) {
-        let sf = screen.axFrame
-        let size = CGSize(width: window.appliedFrame?.width ?? sf.width / 2, height: height)
+    /// Moves a window off-screen, keeping the size of its spot on the strip.
+    private func park(_ window: ManagedWindow, side: StripLayout.Side, from frame: CGRect, screen: NSScreen) {
         let others = NSScreen.screens.filter { $0 != screen }.map(\.axFrame)
-        let options: [CGPoint] = side == .left
-            ? [CGPoint(x: sf.minX - size.width + peek, y: y), CGPoint(x: sf.maxX - peek, y: y),
-               CGPoint(x: sf.maxX - 1, y: sf.maxY - 1), CGPoint(x: sf.minX - size.width + 1, y: sf.maxY - 1)]
-            : [CGPoint(x: sf.maxX - peek, y: y), CGPoint(x: sf.minX - size.width + peek, y: y),
-               CGPoint(x: sf.maxX - 1, y: sf.maxY - 1), CGPoint(x: sf.minX - size.width + 1, y: sf.maxY - 1)]
-        let origin = options.first { p in
-            let r = CGRect(origin: p, size: size)
-            return !others.contains { $0.intersects(r) }
-        } ?? options[0]
-        apply(CGRect(origin: origin, size: size), to: window)
+        apply(StripLayout.parkedFrame(for: frame, side: side, screenFrame: screen.axFrame, otherScreens: others),
+              to: window)
         window.isParked = true
     }
 
@@ -676,7 +663,7 @@ final class WindowManager {
     }
 
     private func isVisible(_ frame: CGRect) -> Bool {
-        NSScreen.screens.contains { $0.axFrame.insetBy(dx: peek + 1, dy: 0).intersects(frame) }
+        NSScreen.screens.contains { $0.axFrame.insetBy(dx: StripLayout.peek + 1, dy: 0).intersects(frame) }
     }
 
     /// Runs a command that rearranges `strip`: its moves play as one animation and

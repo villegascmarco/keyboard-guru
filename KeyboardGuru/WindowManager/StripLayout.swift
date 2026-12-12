@@ -104,6 +104,25 @@ enum StripLayout {
         return .park(rect.minX < area.minX ? .left : .right)
     }
 
+    /// Width of a parked window left showing at the screen edge.
+    static let peek: CGFloat = 8
+
+    /// Where a window whose spot on the strip is `frame` goes when parked: the same size,
+    /// moved off its side of the screen with only `peek` showing. If a display sits on that
+    /// side it goes off the other edge, and with displays on both sides it is tucked under a
+    /// bottom corner. `frame` must carry the column's real width (overrides included): parked
+    /// narrower than it keeps, a window would stick out onto the screen.
+    static func parkedFrame(for frame: CGRect, side: Side, screenFrame sf: CGRect, otherScreens: [CGRect]) -> CGRect {
+        let left = CGPoint(x: sf.minX - frame.width + peek, y: frame.minY)
+        let right = CGPoint(x: sf.maxX - peek, y: frame.minY)
+        let corners = [CGPoint(x: sf.maxX - 1, y: sf.maxY - 1), CGPoint(x: sf.minX - frame.width + 1, y: sf.maxY - 1)]
+        let options = (side == .left ? [left, right] : [right, left]) + corners
+        let origin = options.first { p in
+            !otherScreens.contains { $0.intersects(CGRect(origin: p, size: frame.size)) }
+        } ?? options[0]
+        return CGRect(origin: origin, size: frame.size)
+    }
+
     /// Heights for windows stacked in a column; they always add up to `height` (plus gaps).
     static func stackHeights(weights: [CGFloat], height: CGFloat, gap: CGFloat) -> [CGFloat] {
         guard !weights.isEmpty else { return [] }

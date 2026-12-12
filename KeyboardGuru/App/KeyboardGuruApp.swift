@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Unit tests host inside the app: don't grab hotkeys or ask for permissions.
         guard !Self.isRunningTests else { return }
         AppController.shared.launch()
+        Updater.shared.start()
     }
 
     static var isRunningTests: Bool {

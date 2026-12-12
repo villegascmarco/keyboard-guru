@@ -186,6 +186,8 @@ final class StripIndicator {
     private let panel = makeOverlayPanel(level: .floating, clickThrough: false)
     private let view = IndicatorView()
     private var hideWork: DispatchWorkItem?
+    /// Counts show() calls, so the fade of an earlier one can't hide a later one.
+    private var showCount = 0
 
     init() {
         panel.contentView = view
@@ -205,7 +207,14 @@ final class StripIndicator {
         panel.setFrame(frame, display: true)
         view.unit = unit
         view.needsDisplay = true
-        panel.alphaValue = 1
+        showCount += 1
+        let shown = showCount
+        // Through the animator, so a fade still running from the last show() stops;
+        // a plain assignment would let it finish and the map would vanish.
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0
+            panel.animator().alphaValue = 1
+        }
         panel.orderFrontRegardless()
 
         hideWork?.cancel()
@@ -213,7 +222,11 @@ final class StripIndicator {
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.3
                 self?.panel.animator().alphaValue = 0
-            }, completionHandler: { self?.panel.orderOut(nil) })
+            }, completionHandler: {
+                // A stopped fade completes too: only the latest show() may hide the map.
+                guard let self, self.showCount == shown else { return }
+                self.panel.orderOut(nil)
+            })
         }
         hideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)

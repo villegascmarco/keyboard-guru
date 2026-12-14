@@ -52,8 +52,8 @@ enum HintPlacement {
         return placed
     }
 
-    /// The old placement: the element's left edge, vertically centred, clamped on screen.
-    static func fallback(target t: CGRect, size s: CGSize, bounds: CGRect) -> CGRect {
+    /// Last resort: inside the element at its left edge, vertically centred, clamped on screen.
+    private static func fallback(target t: CGRect, size s: CGSize, bounds: CGRect) -> CGRect {
         var x = t.minX, y = t.midY - s.height / 2
         x = min(max(x, bounds.minX), bounds.maxX - s.width)
         y = min(max(y, bounds.minY), bounds.maxY - s.height)

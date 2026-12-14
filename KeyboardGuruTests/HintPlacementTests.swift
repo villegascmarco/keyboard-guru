@@ -49,9 +49,7 @@ final class HintPlacementTests: XCTestCase {
         let rects = HintPlacement.place(items, in: screen)
         XCTAssertEqual(rects[0].origin, CGPoint(x: 0, y: 392))
     }
-}
 
-extension HintPlacementTests {
     func testCrowdedElementPrefersCoveringNeighboursOverItself() {
         // Middle item of a tight menu-bar-like row, with more targets below: every outside spot
         // touches something, but the label must still stay off its own element.

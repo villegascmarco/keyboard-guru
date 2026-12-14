@@ -10,7 +10,7 @@ import QuartzCore
 /// per animating window.
 final class WindowAnimator {
     /// Kept short so the motion reads as a glide, not a wait.
-    var duration: CFTimeInterval = 0.2
+    private let duration: CFTimeInterval = 0.2
 
     /// Called on every frame (and once at the end) so overlays can follow.
     var onFrame: (() -> Void)?
@@ -74,7 +74,7 @@ final class WindowAnimator {
         stopLink()
         restoreEnhancedUI()
         if frames > 0 {
-            Log.write(String(format: "slide: %d windows, %d frames in %.0f ms, AX %.1f ms/frame",
+            Log.write(String(format: "animator: %d windows, %d frames in %.0f ms, AX %.1f ms/frame",
                              count, frames, (CACurrentMediaTime() - start) * 1000, axTime * 1000 / Double(frames)))
         }
         frames = 0

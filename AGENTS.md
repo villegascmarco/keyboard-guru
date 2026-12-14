@@ -19,19 +19,19 @@ xcodebuild test ... -only-testing:KeyboardGuruTests/HintLabelerTests
 xcodebuild test ... -only-testing:KeyboardGuruTests/StripModelTests/testLocate
 ```
 
-Tests are hosted inside the app; `AppDelegate.isRunningTests` skips `AppController.launch()` so tests never grab hotkeys or prompt for permissions. Tests cover pure logic only (`StripLayout`, `Strip` model, `HintLabeler`, `KeyCombo`/settings), not AX behaviour.
+Tests are hosted inside the app; `AppDelegate.isRunningTests` skips `AppController.launch()` so tests never grab hotkeys or prompt for permissions. Tests cover pure logic only, not AX behaviour, so decisions live in types free of AX and AppKit: `StripLayout`, the `Strip` model, `SnapBack`, `HintLabeler`, `HintPlacement`, `KeyCombo`/settings.
 
 ## Live-testing the window manager
 
 - Never run two KeyboardGuru instances at once (the user may have their own build running).
 - Quit the app gracefully (`osascript -e 'quit app "KeyboardGuru"'`), never `kill`. SIGTERM skips `WindowManager.stop()`, leaving parked windows off-screen, and the next launch drags them onto the main strip.
 - User key bindings live in UserDefaults (`defaults export com.villegas.KeyboardGuru -`, key `bindings`) and may differ from the defaults in `Action.defaultCombo`.
-- Debug timing log: `~/Library/Logs/KeyboardGuru.log` (`Log`).
+- Debug timing log: `~/Library/Logs/KeyboardGuru.log` (`Log`). At 2 MB it rolls over to `KeyboardGuru.old.log`, so older lines may be there.
 - To see a visual behaviour (animations, snapping, overlays), record it: `scripts/record-repro.sh [-d display] [-s seconds] [-f fps] -- <trigger command>` records the screen, runs the trigger (e.g. an `osascript` keystroke), and writes timestamped PNG frames plus the log lines from that window to a temp dir. View the frames in order. Run with `-h` for options. Needs Screen Recording permission for the terminal.
 
 ## Architecture
 
-**Wiring.** `AppController` (singleton) owns `AppSettings`, `HintController` and `WindowManager`. It polls until Accessibility is granted, then starts the event tap and (if enabled) the window manager. `registerShortcuts()` re-registers every `Action` whenever bindings change or the WM starts/stops. WM actions (`requiresWindowManager`: groups navigate/size/stacks) are only grabbed while the WM runs. `perform(_:)` routes a few app-level actions and sends everything else to `WindowManager.perform`.
+**Wiring.** `AppController` (singleton) owns `AppSettings`, `HintController` and `WindowManager`. It polls until Accessibility is granted, then starts the event tap and (if enabled) the window manager. `registerShortcuts()` re-registers every `Action` whenever bindings change or the WM starts/stops; while Settings records a new shortcut, all of them are released (`suspendShortcuts()`). WM actions (`requiresWindowManager`: groups navigate/size/stacks) are only grabbed while the WM runs. `perform(_:)` routes a few app-level actions and sends everything else to `WindowManager.perform`.
 
 **Adding a command** means touching `Action` (case, `group`, `title`, `defaultCombo`; returning `nil` from `defaultCombo` means unbound) and handling it in `WindowManager.perform` or `AppController.perform`. Settings UI lists actions automatically from `Action.allCases`.
 
@@ -40,10 +40,11 @@ Tests are hosted inside the app; `AppDelegate.isRunningTests` skips `AppControll
 **Coordinates.** AX/CG use a top-left origin on the primary display; Cocoa uses bottom-left. Convert with `Geometry` in `Core/AX.swift`. `ManagedWindow` frames are in AX coordinates. `AX.swift` also uses the private `_AXUIElementGetWindow` to map AX elements to `CGWindowID`.
 
 **Window manager** (`WindowManager/`):
-- `StripLayout` is pure geometry (column widths, scroll offset, place vs. park-left/right, peek at neighbours). Keep it free of AX/AppKit so it stays unit-testable. Behaviour changes to layout belong here and in `WindowManagerLogicTests`.
-- `WindowManager.swift` is the orchestrator. It discovers windows (`reconcile`, triggered by workspace notifications plus a 2 s timer), runs AX observers per app, lays out strips, parks off-screen columns at the display edge, snaps back windows the user moved or resized (debounced, then gives up if the app refuses the frame), and drives decorations.
+- `StripLayout` is pure geometry (column widths, scroll offset, place vs. park, where a parked window goes). Columns keep their preset widths; no space is reserved to show neighbours. Keep it free of AX/AppKit so it stays unit-testable. Behaviour changes to layout belong here and in `WindowManagerLogicTests`.
+- `WindowManager.swift` is the orchestrator. It discovers windows (`reconcile`, triggered by workspace notifications plus a 2 s timer), runs AX observers per app, lays out strips, parks off-screen columns at the display edge, snaps back windows the user moved or resized (debounced; the rules, including giving up when the app refuses the frame, are in `SnapBack`), and drives decorations.
+- Every AX call waits at most 0.5 s (`AX.limitMessagingTimeout()` at launch). An app that misses that is *busy*: `reconcile` keeps its windows where they are and skips the app for 5 s, so a hung app can't empty its columns or stall each pass.
 - Motion has two paths. `SlideTransition` gives the carousel effect: it snapshots windows (`WindowSnapshotter`, ScreenCaptureKit, needs Screen Recording), animates the snapshots in an overlay with Core Animation, then drops the real windows at their final frames. Real AX moves are too slow and can't be clipped to one display. `WindowAnimator` is the fallback that animates real window positions only (size is set once up front). Each window's `beltFrame` (its spot on the strip, on screen or not) is what slides diff against.
-- `Overlays.swift` holds the click-through panels: focus border, dimming of inactive windows, tab bars, the strip indicator map, and peek cards (ghost cards for neighbouring columns).
-- The user runs three displays side by side (left and right of the main one), so a window parked "off the edge" can land on an adjacent display. Peeks are done with overlays rather than real off-screen windows for that reason.
+- `Overlays.swift` holds the click-through panels: focus border, dimming of inactive windows, tab bars, and the strip indicator map.
+- The user runs three displays side by side (left and right of the main one), so a window parked "off the edge" can land on an adjacent display.
 
 **Settings** (`AppSettings`): an `ObservableObject` backed by UserDefaults. Changes apply live, and the WM re-lays out on any settings change (debounced).

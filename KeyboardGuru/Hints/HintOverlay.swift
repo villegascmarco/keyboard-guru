@@ -8,14 +8,7 @@ final class HintOverlayWindow: NSPanel {
         hintView = HintView(frame: CGRect(origin: .zero, size: screen.frame.size))
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = false
-        ignoresMouseEvents = true
-        level = .screenSaver
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        isReleasedWhenClosed = false
-        hidesOnDeactivate = false
+        configureAsOverlay(level: .screenSaver, clickThrough: true)
         contentView = hintView
         setFrame(screen.frame, display: false)
         hintView.screenAXOrigin = screen.axFrame.origin

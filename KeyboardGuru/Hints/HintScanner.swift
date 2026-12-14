@@ -4,7 +4,6 @@ import ApplicationServices
 /// Something on screen that can be "clicked" with a hint.
 struct HintTarget {
     let element: AXUIElement
-    let pid: pid_t
     let role: String
     /// AX coordinates.
     let frame: CGRect
@@ -28,7 +27,7 @@ final class HintScanner {
     ]
 
     private let attributeNames = [kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute,
-                                  kAXChildrenAttribute, kAXEnabledAttribute, kAXSubroleAttribute]
+                                  kAXChildrenAttribute, kAXEnabledAttribute]
 
     private let maxNodesPerWindow = 6000
     private let deadline: Date
@@ -151,7 +150,7 @@ final class HintScanner {
 
     private func windowElement(_ id: CGWindowID, pid: pid_t) -> AXUIElement? {
         if let cached = windowCache[pid] { return cached[id] }
-        let windows: [AXUIElement] = timed(pid) { AX.app(pid).attribute(kAXWindowsAttribute) ?? [] }
+        let windows = timed(pid) { AX.app(pid).windows ?? [] }
         var map: [CGWindowID: AXUIElement] = [:]
         for w in windows { if let wid = w.windowID { map[wid] = w } }
         windowCache[pid] = map
@@ -192,28 +191,19 @@ final class HintScanner {
                 seen += 1
                 let v = timed(pid) { item.attributes([kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute,
                                                      kAXEnabledAttribute, kAXTitleAttribute, kAXChildrenAttribute]) }
-                guard (v[0] as? String) == kAXMenuItemRole,
-                      let p = Self.axValue(v[1])?.cgPoint, let s = Self.axValue(v[2])?.cgSize,
-                      s.width > 0, s.height > 0 else { continue }
-                let frame = CGRect(origin: p, size: s)
-                guard frame.intersects(screen) else { continue }
+                guard (v[0] as? String) == kAXMenuItemRole, let frame = AX.frame(position: v[1], size: v[2]),
+                      frame.width > 0, frame.height > 0, frame.intersects(screen) else { continue }
                 let enabled = v[3] as? Bool ?? true
                 let title = v[4] as? String ?? ""
                 if enabled && !title.isEmpty {
-                    targets.append(HintTarget(element: item, pid: pid, role: kAXMenuItemRole, frame: frame))
+                    targets.append(HintTarget(element: item, role: kAXMenuItemRole, frame: frame))
                 }
                 // An open submenu shows up as an on-screen AXMenu child.
                 for child in (v[5] as? [AXUIElement] ?? []) where child.role == kAXMenuRole {
-                    if let f = self.frame(of: child), f.width > 0, f.intersects(screen) { queue.append(child) }
+                    if let f = child.frame, f.width > 0, f.intersects(screen) { queue.append(child) }
                 }
             }
         }
-    }
-
-    private func frame(of element: AXUIElement) -> CGRect? {
-        let v = element.attributes([kAXPositionAttribute, kAXSizeAttribute])
-        guard let p = Self.axValue(v[0])?.cgPoint, let s = Self.axValue(v[1])?.cgSize else { return nil }
-        return CGRect(origin: p, size: s)
     }
 
     // MARK: - Tree walking
@@ -230,14 +220,9 @@ final class HintScanner {
 
             let values = timed(pid) { element.attributes(attributeNames) }
             let role = values[0] as? String ?? ""
-            let position = Self.axValue(values[1])?.cgPoint
-            let size = Self.axValue(values[2])?.cgSize
+            let frame = AX.frame(position: values[1], size: values[2])
             let children = values[3] as? [AXUIElement] ?? []
             let enabled = values[4] as? Bool ?? true
-            let subrole = values[5] as? String
-
-            var frame: CGRect?
-            if let position, let size { frame = CGRect(origin: position, size: size) }
 
             // Prune subtrees that are scrolled out of view.
             if let frame, frame.width > 0, frame.height > 0, depth > 0,
@@ -246,12 +231,12 @@ final class HintScanner {
             }
 
             if depth > 0, enabled, let frame, frame.width >= 4, frame.height >= 4,
-               isActionable(role: role, subrole: subrole, frame: frame) {
+               isActionable(role: role, frame: frame) {
                 let visibleRect = frame.intersection(clip)
                 if !visibleRect.isNull && visibleRect.width >= 3 && visibleRect.height >= 3 {
                     let center = CGPoint(x: visibleRect.midX, y: visibleRect.midY)
                     if !occluders.contains(where: { $0.contains(center) }) {
-                        targets.append(HintTarget(element: element, pid: pid, role: role, frame: visibleRect))
+                        targets.append(HintTarget(element: element, role: role, frame: visibleRect))
                     }
                 }
             }
@@ -263,7 +248,7 @@ final class HintScanner {
         }
     }
 
-    private func isActionable(role: String, subrole: String?, frame: CGRect) -> Bool {
+    private func isActionable(role: String, frame: CGRect) -> Bool {
         guard Self.actionableRoles.contains(role) else { return false }
         if role == kAXRowRole {
             // Rows are useful in sidebars / lists, but not giant table rows.
@@ -277,14 +262,14 @@ final class HintScanner {
               !slowPIDs.contains(pid) else { return }
         for item in timed(pid, { menuBar.children }) {
             if slowPIDs.contains(pid) || Date() > deadline { return }
-            guard let frame = timed(pid, { frame(of: item) }), frame.width > 0 else { continue }
+            guard let frame = timed(pid, { item.frame }), frame.width > 0 else { continue }
             // The menu bar is reported on the primary display; mirror onto this screen.
             var shifted = frame
             if !screen.contains(CGPoint(x: frame.midX, y: frame.midY)) {
                 shifted.origin.x += screen.minX - primary.minX
                 shifted.origin.y += screen.minY - primary.minY
             }
-            targets.append(HintTarget(element: item, pid: pid, role: kAXMenuBarItemRole, frame: shifted))
+            targets.append(HintTarget(element: item, role: kAXMenuBarItemRole, frame: shifted))
         }
     }
 
@@ -295,19 +280,14 @@ final class HintScanner {
         for list in timed(pid, { axDock.children }) where list.role == kAXListRole {
             for item in timed(pid, { list.children }) {
                 if slowPIDs.contains(pid) || Date() > deadline { return }
-                guard let frame = timed(pid, { frame(of: item) }), frame.width > 0,
+                guard let frame = timed(pid, { item.frame }), frame.width > 0,
                       screen.contains(CGPoint(x: frame.midX, y: frame.midY)) else { continue }
-                targets.append(HintTarget(element: item, pid: dock.processIdentifier, role: "AXDockItem", frame: frame))
+                targets.append(HintTarget(element: item, role: "AXDockItem", frame: frame))
             }
         }
     }
 
     // MARK: - Helpers
-
-    private static func axValue(_ any: Any?) -> AXValue? {
-        guard let any, CFGetTypeID(any as CFTypeRef) == AXValueGetTypeID() else { return nil }
-        return (any as! AXValue)
-    }
 
     private func isFullyCovered(_ rect: CGRect, by occluders: [CGRect]) -> Bool {
         occluders.contains { $0.contains(rect) }

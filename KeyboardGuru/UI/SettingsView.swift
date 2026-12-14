@@ -1,28 +1,36 @@
 import SwiftUI
 
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
     private var window: NSWindow?
+    private let recording = ShortcutRecording(controller: .shared)
 
     func show() {
         if window == nil {
-            let hosting = NSHostingController(rootView: SettingsView(controller: .shared, settings: .shared))
-            let w = NSWindow(contentViewController: hosting)
+            let view = SettingsView(controller: .shared, settings: .shared, recording: recording)
+            let w = NSWindow(contentViewController: NSHostingController(rootView: view))
             w.title = "Keyboard Guru Settings"
             w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             w.setContentSize(NSSize(width: 640, height: 560))
             w.isReleasedWhenClosed = false
+            w.delegate = self
             w.center()
             window = w
         }
         NSApp.activate()
         window?.makeKeyAndOrderFront(nil)
     }
+
+    /// Closing the window mid-recording must not leave every shortcut switched off.
+    func windowWillClose(_ notification: Notification) {
+        recording.stop()
+    }
 }
 
 struct SettingsView: View {
     @ObservedObject var controller: AppController
     @ObservedObject var settings: AppSettings
+    let recording: ShortcutRecording
 
     var body: some View {
         TabView {
@@ -32,7 +40,7 @@ struct SettingsView: View {
                 .tabItem { Label("Hints", systemImage: "character.cursor.ibeam") }
             WindowManagerTab(controller: controller, settings: settings)
                 .tabItem { Label("Windows", systemImage: "rectangle.split.3x1") }
-            ShortcutsTab(controller: controller, settings: settings)
+            ShortcutsTab(controller: controller, settings: settings, recording: recording)
                 .tabItem { Label("Shortcuts", systemImage: "keyboard") }
         }
         .padding()
@@ -163,15 +171,8 @@ private struct WindowManagerTab: View {
                     Slider(value: $settings.outerGap, in: 0...40, step: 1)
                     Text("\(Int(settings.outerGap)) pt").monospacedDigit().frame(width: 44)
                 }
-                HStack {
-                    Text("Neighbour peek")
-                    Slider(value: $settings.peekFraction, in: 0...0.15, step: 0.01)
-                    Text("\(Int((settings.peekFraction * 100).rounded()))%").monospacedDigit().frame(width: 44)
-                }
-                Text("When windows don't all fit, this much of the window on each side of the focused one stays visible, with its app icon, so you can see what Focus left / right will switch to. 0% turns it off.")
-                    .font(.caption).foregroundStyle(.secondary)
                 Picker("Centre focused column", selection: $settings.centerMode) {
-                    ForEach(AppSettings.CenterMode.allCases) { Text($0.title).tag($0) }
+                    ForEach(StripLayout.CenterMode.allCases) { Text($0.title).tag($0) }
                 }
             }
             Section("Appearance") {
@@ -196,12 +197,8 @@ private struct WindowManagerTab: View {
                     Text("One per line. These apps are never tiled.")
                         .font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Add frontmost app") {
-                        if let id = NSWorkspace.shared.runningApplications.first(where: { $0.isActive && $0.bundleIdentifier != Bundle.main.bundleIdentifier })?.bundleIdentifier {
-                            floatingText += (floatingText.isEmpty ? "" : "\n") + id
-                            saveFloating()
-                        }
-                    }
+                    Button("Add frontmost app", action: addFrontmostApp)
+                        .help("Adds the app whose window is right behind this one")
                     Button("Apply", action: saveFloating)
                 }
             }
@@ -217,16 +214,29 @@ private struct WindowManagerTab: View {
         if !values.isEmpty { settings.widthPresets = values.sorted() }
     }
 
-    private func saveFloating() {
-        settings.floatingBundleIDs = floatingText.split(whereSeparator: \.isNewline)
+    private var floatingIDs: [String] {
+        floatingText.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
+    }
+
+    private func saveFloating() {
+        settings.floatingBundleIDs = floatingIDs
+    }
+
+    /// This window is in front while the button is clicked, so "frontmost" means the
+    /// app the user was in just before.
+    private func addFrontmostApp() {
+        guard let id = WindowFocus.lastOtherApp()?.bundleIdentifier else { NSSound.beep(); return }
+        if !floatingIDs.contains(id) { floatingText += (floatingText.isEmpty ? "" : "\n") + id }
+        saveFloating()
     }
 }
 
 private struct ShortcutsTab: View {
     @ObservedObject var controller: AppController
     @ObservedObject var settings: AppSettings
+    let recording: ShortcutRecording
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -243,7 +253,7 @@ private struct ShortcutsTab: View {
                             HStack {
                                 Text(action.title)
                                 Spacer()
-                                ShortcutRecorder(action: action, settings: settings)
+                                ShortcutRecorder(action: action, settings: settings, recording: recording)
                             }
                         }
                     }
@@ -257,6 +267,17 @@ private struct ShortcutsTab: View {
                 Spacer()
                 Button("Restore defaults") { settings.resetBindings() }
             }
+        }
+        .onDisappear { recording.stop() }
+    }
+}
+
+private extension StripLayout.CenterMode {
+    var title: String {
+        switch self {
+        case .never: return "Never"
+        case .onOverflow: return "When the strip overflows"
+        case .always: return "Always"
         }
     }
 }

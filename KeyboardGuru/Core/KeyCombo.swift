@@ -16,6 +16,17 @@ struct KeyCombo: Codable, Hashable {
         self.init(keyCode: UInt32(keyCode), modifiers: modifiers)
     }
 
+    /// The shortcut a key-down event stands for.
+    init(_ event: CGEvent) {
+        let flags = event.flags
+        var modifiers: NSEvent.ModifierFlags = []
+        if flags.contains(.maskCommand) { modifiers.insert(.command) }
+        if flags.contains(.maskAlternate) { modifiers.insert(.option) }
+        if flags.contains(.maskControl) { modifiers.insert(.control) }
+        if flags.contains(.maskShift) { modifiers.insert(.shift) }
+        self.init(keyCode: UInt32(event.getIntegerValueField(.keyboardEventKeycode)), modifiers: modifiers)
+    }
+
     static let relevantModifiers: NSEvent.ModifierFlags = [.command, .option, .control, .shift]
 
     var modifierFlags: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: modifiers) }
@@ -56,12 +67,12 @@ enum KeyNames {
     /// Human readable name of a key, honouring the current keyboard layout.
     static func name(for keyCode: UInt32) -> String {
         if let s = special[Int(keyCode)] { return s }
-        if let c = character(for: keyCode, shift: false), !c.isEmpty { return c.uppercased() }
+        if let c = character(for: keyCode), !c.isEmpty { return c.uppercased() }
         return "#\(keyCode)"
     }
 
-    /// The character produced by a key code on the current layout (no modifiers).
-    static func character(for keyCode: UInt32, shift: Bool) -> String? {
+    /// The character a key produces on the current layout, without modifiers.
+    private static func character(for keyCode: UInt32) -> String? {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
             return nil
@@ -72,10 +83,8 @@ enum KeyNames {
             var deadKeys: UInt32 = 0
             var chars = [UniChar](repeating: 0, count: 4)
             var length = 0
-            let modifierState: UInt32 = shift ? UInt32(shiftKey >> 8) & 0xFF : 0
-            let status = UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay),
-                                        modifierState, UInt32(LMGetKbdType()),
-                                        OptionBits(kUCKeyTranslateNoDeadKeysBit),
+            let status = UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0,
+                                        UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
                                         &deadKeys, chars.count, &length, &chars)
             guard status == noErr, length > 0 else { return nil }
             return String(utf16CodeUnits: chars, count: length)

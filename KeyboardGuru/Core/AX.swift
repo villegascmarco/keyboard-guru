@@ -31,9 +31,24 @@ enum AX {
         }
     }
 
-    static let systemWide = AXUIElementCreateSystemWide()
+    /// Caps how long any AX call waits for a busy app (the system default is 6 s),
+    /// so one unresponsive app can't stall the main thread. Applies to every element.
+    static func limitMessagingTimeout() {
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+    }
 
     static func app(_ pid: pid_t) -> AXUIElement { AXUIElementCreateApplication(pid) }
+
+    /// A frame from the position and size values that `AXUIElement.attributes(_:)` returns.
+    static func frame(position: Any?, size: Any?) -> CGRect? {
+        guard let p = value(position)?.cgPoint, let s = value(size)?.cgSize else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+
+    private static func value(_ any: Any?) -> AXValue? {
+        guard let any, CFGetTypeID(any as CFTypeRef) == AXValueGetTypeID() else { return nil }
+        return (any as! AXValue)
+    }
 }
 
 extension AXUIElement {
@@ -48,6 +63,16 @@ extension AXUIElement {
     var isAlive: Bool {
         var value: CFTypeRef?
         return AXUIElementCopyAttributeValue(self, kAXRoleAttribute as CFString, &value) == .success
+    }
+
+    /// An app element's windows. Nil when the app can't answer right now (busy, or
+    /// Accessibility was revoked), as opposed to [] for an app that has no windows.
+    var windows: [AXUIElement]? {
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(self, kAXWindowsAttribute as CFString, &value) {
+        case .cannotComplete, .apiDisabled: return nil
+        default: return value as? [AXUIElement] ?? []
+        }
     }
 
     /// Fetch several attributes in one IPC round-trip. Missing values come back as nil.
@@ -76,7 +101,6 @@ extension AXUIElement {
     }
 
     var role: String? { attribute(kAXRoleAttribute) }
-    var subrole: String? { attribute(kAXSubroleAttribute) }
     var title: String? { attribute(kAXTitleAttribute) }
     var children: [AXUIElement] { attribute(kAXChildrenAttribute) ?? [] }
 
@@ -91,20 +115,10 @@ extension AXUIElement {
         return _AXUIElementGetWindow(self, &id) == .success && id != 0 ? id : nil
     }
 
-    var position: CGPoint? {
-        guard let value: AXValue = attribute(kAXPositionAttribute) else { return nil }
-        return value.cgPoint
-    }
-
-    var size: CGSize? {
-        guard let value: AXValue = attribute(kAXSizeAttribute) else { return nil }
-        return value.cgSize
-    }
-
     /// Frame in AX (top-left origin) global coordinates.
     var frame: CGRect? {
-        guard let p = position, let s = size else { return nil }
-        return CGRect(origin: p, size: s)
+        let values = attributes([kAXPositionAttribute, kAXSizeAttribute])
+        return AX.frame(position: values[0], size: values[1])
     }
 
     func setPosition(_ p: CGPoint) {
@@ -151,10 +165,6 @@ enum Geometry {
     static func cocoaRect(fromAX r: CGRect) -> CGRect {
         CGRect(x: r.minX, y: primaryHeight - r.maxY, width: r.width, height: r.height)
     }
-
-    static func cocoaPoint(fromAX p: CGPoint) -> CGPoint {
-        CGPoint(x: p.x, y: primaryHeight - p.y)
-    }
 }
 
 extension NSScreen {
@@ -168,7 +178,7 @@ extension NSScreen {
     /// Visible frame (minus menu bar and Dock) in AX coordinates.
     var axVisibleFrame: CGRect { Geometry.axRect(fromCocoa: visibleFrame) }
 
-    /// Screen that contains the largest part of `axRect`.
+    /// Screen that contains the largest part of `axRect`, else the nearest one.
     static func screen(containingAX axRect: CGRect) -> NSScreen? {
         var best: NSScreen?
         var bestArea: CGFloat = 0
@@ -184,10 +194,6 @@ extension NSScreen {
             }
         }
         return best
-    }
-
-    static func screen(containingAXPoint p: CGPoint) -> NSScreen? {
-        NSScreen.screens.first { $0.axFrame.contains(p) }
     }
 
     static var withMouse: NSScreen? {

@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs the test suite before each commit; the commit is stopped if the build
+# or any test fails. Skip in an emergency with `git commit --no-verify`.
+# Enable once per clone: git config core.hooksPath .githooks
+
+# Only run when the commit touches app code, tests or the Xcode project.
+if ! git diff --cached --name-only | grep -qE '^(KeyboardGuru|KeyboardGuruTests|KeyboardGuru\.xcodeproj)/'; then
+    exit 0
+fi
+
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+DERIVED="${TMPDIR:-/tmp}/keyboard-guru-precommit-dd"
+LOG="${TMPDIR:-/tmp}/keyboard-guru-precommit.log"
+
+echo "pre-commit: running tests..."
+if xcodebuild test -project KeyboardGuru.xcodeproj -scheme KeyboardGuru \
+    -destination 'platform=macOS' -derivedDataPath "$DERIVED" >"$LOG" 2>&1; then
+    echo "pre-commit: tests passed"
+    exit 0
+fi
+
+echo "pre-commit: build or tests failed, commit stopped. Full log: $LOG"
+grep -E "error:|failed" "$LOG" | head -20
+exit 1

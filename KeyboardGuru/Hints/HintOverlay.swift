@@ -31,10 +31,14 @@ final class HintView: NSView {
         let frame: CGRect // AX coordinates
     }
 
-    var hints: [Hint] = [] { didSet { needsDisplay = true } }
+    var hints: [Hint] = [] { didSet { labelRects = nil; needsDisplay = true } }
     var typed: String = "" { didSet { needsDisplay = true } }
     var isLoading = false { didSet { needsDisplay = true } }
-    var fontSize: CGFloat = 12
+    var fontSize: CGFloat = 12 { didSet { labelRects = nil } }
+    /// Label rects in view coordinates, one per hint. Computed once per hint set (labels are
+    /// monospaced, so typing doesn't change their size) so they don't move while typing.
+    private var labelRects: [CGRect]?
+    private static let padX: CGFloat = 4, padY: CGFloat = 1.5
     var screenAXOrigin: CGPoint = .zero
 
     override var isFlipped: Bool { true }
@@ -54,19 +58,13 @@ final class HintView: NSView {
         let fill = NSColor(calibratedRed: 1.0, green: 0.84, blue: 0.25, alpha: 0.95)
         let stroke = NSColor(calibratedRed: 0.75, green: 0.55, blue: 0.0, alpha: 1)
 
-        for hint in hints where hint.label.hasPrefix(typed) {
+        let rects = labelRects ?? computeLabelRects(font: font)
+        labelRects = rects
+        let padX = Self.padX, padY = Self.padY
+        for (hint, rect) in zip(hints, rects) where hint.label.hasPrefix(typed) {
             let text = NSMutableAttributedString(string: String(hint.label.prefix(typed.count)).uppercased(), attributes: typedAttrs)
             text.append(NSAttributedString(string: String(hint.label.dropFirst(typed.count)).uppercased(), attributes: restAttrs))
-            let textSize = text.size()
-            let padX: CGFloat = 4, padY: CGFloat = 1.5
-            let w = textSize.width + padX * 2
-            let h = textSize.height + padY * 2
-            // Anchor to the left-centre of the element, kept inside the element when possible.
-            var x = hint.frame.minX - screenAXOrigin.x
-            var y = hint.frame.midY - screenAXOrigin.y - h / 2
-            x = min(max(x, 0), bounds.width - w)
-            y = min(max(y, 0), bounds.height - h)
-            let rect = CGRect(x: x, y: y, width: w, height: h)
+            let x = rect.minX, y = rect.minY
             let path = NSBezierPath(roundedRect: rect, xRadius: 3, yRadius: 3)
             fill.setFill()
             path.fill()
@@ -75,6 +73,17 @@ final class HintView: NSView {
             path.stroke()
             text.draw(at: CGPoint(x: x + padX, y: y + padY))
         }
+    }
+
+    /// Places labels beside their elements (see `HintPlacement`) so the element stays visible.
+    private func computeLabelRects(font: NSFont) -> [CGRect] {
+        let items = hints.map { hint -> HintPlacement.Item in
+            let size = NSAttributedString(string: hint.label.uppercased(), attributes: [.font: font]).size()
+            let target = hint.frame.offsetBy(dx: -screenAXOrigin.x, dy: -screenAXOrigin.y)
+            return .init(target: target, labelSize: CGSize(width: ceil(size.width) + Self.padX * 2,
+                                                           height: ceil(size.height) + Self.padY * 2))
+        }
+        return HintPlacement.place(items, in: bounds)
     }
 
     /// Small pill at the top centre of the screen shown while scanning.

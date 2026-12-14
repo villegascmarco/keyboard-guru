@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the generated Info.plist. Sparkle reads these. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/villegascmarco/keyboard-guru/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>zVuS0nGwoUzZ3I2x8nBR3HgYwbc/k/zrOwt53vPzxfg=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+</dict>
+</plist>

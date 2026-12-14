@@ -3,6 +3,7 @@ import SwiftUI
 struct MenuContent: View {
     @ObservedObject var controller: AppController
     @ObservedObject var settings: AppSettings
+    @ObservedObject var updater = Updater.shared
 
     var body: some View {
         if !controller.isTrusted {
@@ -27,6 +28,9 @@ struct MenuContent: View {
 
         Divider()
 
+        Button("Check for Updates…") { updater.checkForUpdates() }
+            .disabled(!updater.canCheckForUpdates)
+        Text("Version \(Updater.currentVersion)")
         Button("Settings…") { SettingsWindowController.shared.show() }
             .keyboardShortcut(",")
         Button("Quit Keyboard Guru") { NSApp.terminate(nil) }

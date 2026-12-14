@@ -97,6 +97,91 @@ final class StripModelTests: XCTestCase {
         XCTAssertEqual(column.active?.id, 2)
     }
 
+    // MARK: Windows that leave and come back (fullscreen video, minimise, hide)
+
+    func testReturningWindowKeepsWidthAndPlace() {
+        let s = strip([[1], [2], [3]])
+        s.columns[1].widthFraction = 2.0 / 3.0
+        s.focusedIndex = 1
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+
+        s.restore(window(2), from: memory, isFocusedWindow: true)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [1, 2, 3])
+        XCTAssertEqual(s.columns[1].widthFraction, 2.0 / 3.0, accuracy: 0.0001, "not reset to the default width")
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 2)
+    }
+
+    func testReturningFirstColumnGoesBackFirst() {
+        let s = strip([[1], [2]])
+        s.columns[0].isFullWidth = true
+        let memory = s.memory(of: 1)!
+        s.remove(1)
+        s.focusedIndex = 0
+
+        s.restore(window(1), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [1, 2])
+        XCTAssertTrue(s.columns[0].isFullWidth)
+        XCTAssertEqual(s.focusedColumn?.windows.first?.id, 2, "focus stays on the same window")
+    }
+
+    func testReturningWindowWhoseNeighbourClosedOpensBesideFocus() {
+        let s = strip([[1], [2], [3]])
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+        s.remove(1)
+        s.focusedIndex = 0
+
+        s.restore(window(2), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.map { $0.windows[0].id }, [3, 2])
+        XCTAssertEqual(s.columns[1].widthFraction, memory.widthFraction)
+    }
+
+    func testReturningWindowRejoinsItsStackAtItsRow() {
+        let s = strip([[1], [2, 3, 4]])
+        s.columns[1].activeIndex = 2 // window 4 active
+        s.columns[1].windows[1].heightWeight = 2
+        let memory = s.memory(of: 3)!
+        s.remove(3)
+
+        s.restore(window(3), from: memory, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.count, 2, "no extra column")
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3, 4])
+        XCTAssertEqual(s.columns[1].active?.id, 4, "the same window stays active")
+        XCTAssertEqual(s.columns[1].windows[1].heightWeight, 2)
+    }
+
+    func testFocusedReturningWindowBecomesActiveInStack() {
+        let s = strip([[1], [2, 3]])
+        s.focusedIndex = 0
+        let memory = s.memory(of: 2)!
+        s.remove(2)
+
+        s.restore(window(2), from: memory, isFocusedWindow: true)
+
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3], "goes back on top")
+        XCTAssertEqual(s.columns[1].active?.id, 2)
+        XCTAssertEqual(s.focusedIndex, 1)
+    }
+
+    func testWholeStackLeavingComesBackTogether() {
+        let s = strip([[1], [2, 3]])
+        let m2 = s.memory(of: 2)!
+        s.remove(2)
+        let m3 = s.memory(of: 3)!
+        s.remove(3)
+
+        s.restore(window(3), from: m3, isFocusedWindow: false)
+        s.restore(window(2), from: m2, isFocusedWindow: false)
+
+        XCTAssertEqual(s.columns.count, 2)
+        XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3])
+    }
+
     func testRemoveUnknownIsNoop() {
         let s = strip([[1]])
         XCTAssertNil(s.remove(42))
@@ -214,15 +299,15 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(single.widths, [1000], "a lone full-width window still fills the screen")
     }
 
-    func testFullWidthColumnLeavesPeekOnBothSides() {
+    func testFocusedFullWidthColumnFillsAreaWithoutPeek() {
         let cols = [Spec(fraction: 0.5, isFullWidth: false), Spec(fraction: 0.5, isFullWidth: true), Spec(fraction: 0.5, isFullWidth: false)]
         for mode in AppSettings.CenterMode.allCases {
             let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0, areaWidth: 1000, gap: 10,
                                         centerMode: mode, centerRequested: false, peek: 50)
-            XCTAssertEqual(r.widths[1], 880, "capped to area − 2 × (peek + gap)")
-            XCTAssertEqual(r.xs[1] - r.scroll, 60, accuracy: 0.5, "\(mode)")
-            XCTAssertEqual(visibleWidth(r, 0, area: 1000), 50, accuracy: 0.5, "left neighbour peeks (\(mode))")
-            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 50, accuracy: 0.5, "right neighbour peeks (\(mode))")
+            XCTAssertEqual(r.widths[1], 1000, "fills the area edge to edge (\(mode))")
+            XCTAssertEqual(r.xs[1] - r.scroll, 0, accuracy: 0.5, "\(mode)")
+            XCTAssertEqual(visibleWidth(r, 0, area: 1000), 0, accuracy: 0.5, "no left peek (\(mode))")
+            XCTAssertEqual(visibleWidth(r, 2, area: 1000), 0, accuracy: 0.5, "no right peek (\(mode))")
         }
     }
 
@@ -235,6 +320,8 @@ final class StripLayoutTests: XCTestCase {
                                         gap: 10, centerMode: .never, centerRequested: false, peek: 50)
             scroll = r.scroll
             XCTAssertEqual(visibleWidth(r, fi, area: 1000), r.widths[fi], accuracy: 0.5, "focused \(fi) fully visible")
+            // A focused full-width column fills the area: no neighbours peek.
+            if cols[fi].isFullWidth || cols[fi].fraction >= 0.999 { continue }
             if fi > 0 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi - 1, area: 1000), 49.5, "left of \(fi)") }
             if fi < cols.count - 1 { XCTAssertGreaterThanOrEqual(visibleWidth(r, fi + 1, area: 1000), 49.5, "right of \(fi)") }
         }
@@ -248,6 +335,53 @@ final class StripLayoutTests: XCTestCase {
         let last = StripLayout.compute(columns: cols, focusedIndex: 2, currentScroll: 0, areaWidth: 1000, gap: 10,
                                        centerMode: .never, centerRequested: false, peek: 50)
         XCTAssertEqual(last.scroll, last.total - 1000, accuracy: 0.5)
+    }
+
+    // MARK: Windows that keep their own width
+
+    func testNextColumnStartsWhereAWiderWindowEnds() {
+        // The middle window would not shrink to 495 and kept 700.
+        var cols = specs([0.5, 0.5, 0.5])
+        cols[1].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 0, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.requested, [495, 495, 495])
+        XCTAssertEqual(r.widths, [495, 700, 495])
+        XCTAssertEqual(r.xs, [0, 505, 1215])
+        XCTAssertEqual(r.total, 1710)
+    }
+
+    func testLastColumnFlushRightBesideAWiderWindow() {
+        // Focusing the last column scrolls far enough that the wide window ends
+        // one gap before it, instead of sitting underneath it.
+        var cols = specs([0.5, 0.5])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        let firstEnd = r.xs[0] + r.widths[0] - r.scroll
+        let lastStart = r.xs[1] - r.scroll
+        XCTAssertEqual(lastStart - firstEnd, 10)
+        XCTAssertEqual(lastStart + r.widths[1], 1000, "last column flush with the right edge")
+    }
+
+    func testOverrideForAnotherWidthIsIgnored() {
+        // Learned at 495; after switching the column to a 0.75 preset it asks for a
+        // new width, and the app gets to try that one.
+        var cols = specs([0.75])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 0, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.widths, [748])
+    }
+
+    func testWiderWindowCanMakeTheStripOverflow() {
+        // Two halves fit, but one keeps 700: the strip now overflows and scrolls.
+        var cols = specs([0.5, 0.5])
+        cols[0].overrides = [.init(requested: 495, actual: 700)]
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 0,
+                                    areaWidth: 1000, gap: 10, centerMode: .never, centerRequested: false)
+        XCTAssertEqual(r.total, 1205)
+        XCTAssertEqual(r.scroll, 205)
     }
 
     func testEmptyStrip() {

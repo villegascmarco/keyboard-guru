@@ -10,11 +10,18 @@ final class ManagedWindow {
     var heightWeight: CGFloat = 1
     /// Last frame we applied (AX coordinates). Used to skip redundant moves.
     var appliedFrame: CGRect?
+    /// Frame last read from the window itself (nil after a new target is applied).
+    var actualFrame: CGRect?
     /// Whether the window is currently pushed off-screen.
     var isParked = false
     /// Where the window sits on its strip's belt (AX coordinates), whether or
     /// not it is on screen. Nil for hidden tabs. Drives carousel slides.
     var beltFrame: CGRect?
+    /// Width the strip last asked this window's column for (before overrides).
+    var requestedWidth: CGFloat?
+    /// The app kept another width when asked for `requested`; the strip lays the
+    /// column out at the kept width so neighbours start where the window ends.
+    var widthOverride: StripLayout.WidthOverride?
 
     init(id: CGWindowID, element: AXUIElement, pid: pid_t) {
         self.id = id
@@ -98,6 +105,75 @@ final class Strip {
         if isFocusedWindow {
             focusedIndex = columns.firstIndex { $0 === column } ?? focusedIndex
         }
+    }
+
+    /// What to remember about a window's column when it leaves the strip for a while
+    /// (fullscreen, minimised, app hidden), so it comes back as it was.
+    struct ColumnMemory: Equatable {
+        var widthFraction: CGFloat
+        var isFullWidth: Bool
+        /// First window of the column to its left; nil if it was the first column.
+        var leftNeighbour: CGWindowID?
+        /// The other windows stacked in its column, top to bottom.
+        var stackAbove: [CGWindowID] = []
+        var stackBelow: [CGWindowID] = []
+        var wasActive = false
+        var heightWeight: CGFloat = 1
+    }
+
+    func memory(of id: CGWindowID) -> ColumnMemory? {
+        guard let (c, r) = locate(id) else { return nil }
+        let column = columns[c]
+        let ids = column.windows.map(\.id)
+        return ColumnMemory(widthFraction: column.widthFraction, isFullWidth: column.isFullWidth,
+                            leftNeighbour: c > 0 ? columns[c - 1].windows.first?.id : nil,
+                            stackAbove: Array(ids[..<r]), stackBelow: Array(ids[(r + 1)...]),
+                            wasActive: column.activeIndex == r,
+                            heightWeight: column.windows[r].heightWeight)
+    }
+
+    /// Puts a returning window back where it was: into its old stack if any of its
+    /// stack-mates is still on the strip, otherwise as its own column at its old
+    /// width beside its old neighbour. Falls back to opening it like a new window.
+    func restore(_ window: ManagedWindow, from memory: ColumnMemory, isFocusedWindow: Bool) {
+        window.heightWeight = memory.heightWeight
+        if rejoinStack(window, from: memory, isFocusedWindow: isFocusedWindow) { return }
+
+        let column = Column(window: window, width: memory.widthFraction)
+        column.isFullWidth = memory.isFullWidth
+        let index: Int?
+        if let neighbour = memory.leftNeighbour {
+            index = locate(neighbour).map { $0.column + 1 }
+        } else {
+            index = 0
+        }
+        guard let index else {
+            addNewWindow(column, isFocusedWindow: isFocusedWindow, initial: false)
+            return
+        }
+        columns.insert(column, at: index)
+        if isFocusedWindow {
+            focusedIndex = index
+        } else if focusedIndex >= index && columns.count > 1 {
+            focusedIndex += 1 // keep focus on the same column
+        }
+    }
+
+    private func rejoinStack(_ window: ManagedWindow, from memory: ColumnMemory, isFocusedWindow: Bool) -> Bool {
+        guard let c = (memory.stackAbove + memory.stackBelow).lazy.compactMap({ self.locate($0)?.column }).first
+        else { return false }
+        let column = columns[c]
+        // Go back just above the nearest old stack-mate that was below it, if it is still here.
+        let row = memory.stackBelow.lazy.compactMap { id in column.windows.firstIndex { $0.id == id } }.first
+            ?? column.windows.count
+        column.windows.insert(window, at: row)
+        if isFocusedWindow || memory.wasActive {
+            column.activeIndex = row
+        } else if column.activeIndex >= row {
+            column.activeIndex += 1 // keep the same window active
+        }
+        if isFocusedWindow { focusedIndex = c }
+        return true
     }
 
     /// Removes a window, deleting its column if it becomes empty.

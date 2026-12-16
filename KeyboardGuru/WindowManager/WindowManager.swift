@@ -51,8 +51,9 @@ final class WindowManager {
     private var deferred: [CGWindowID: (window: ManagedWindow, frame: CGRect)] = [:]
     /// True while a user command is laying out, so moves are animated.
     private var animateLayout = false
-    /// Window that is about to receive focus; shown as focused right away.
-    private var focusOverride: CGWindowID?
+    /// Window that is about to receive focus: shown and treated as focused right away,
+    /// while focus reports that still name the previous window are ignored.
+    private var pendingFocus = PendingFocus()
     /// Focused window from the last full decoration pass (reused per frame).
     private var lastFocusedID: CGWindowID?
     /// Strip whose map should be shown after the next layout (set while a shortcut runs).
@@ -157,7 +158,7 @@ final class WindowManager {
         strips.removeAll()
         floatingFocusID = nil
         floatingFocusFrame = nil
-        focusOverride = nil
+        pendingFocus.clear()
         focusBorder.hide()
         dimOverlays.hideAll()
         tabBars.hideAll()
@@ -524,6 +525,11 @@ final class WindowManager {
             updateDecorations()
             return
         }
+        // Our own focus request is still landing: the old window is reported for a moment.
+        if pendingFocus.isStale(id) {
+            updateDecorations()
+            return
+        }
         guard let strip = strip(containing: id), let loc = strip.locate(id) else {
             // Might be a brand new window.
             scheduleReconcile()
@@ -773,7 +779,8 @@ final class WindowManager {
     private func updateDecorations(refreshFocus: Bool = true) {
         // Overlays would show through the slide; they come back when it lands.
         guard isRunning, !slide.isRunning else { return }
-        let focusedID = refreshFocus ? (focusOverride ?? WindowFocus.focusedWindow()?.windowID) : lastFocusedID
+        let focusedID = refreshFocus ? pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
+            : lastFocusedID
         lastFocusedID = focusedID
         var focusedFrame: CGRect?
         var inactive: [(id: CGWindowID, frame: CGRect)] = []
@@ -833,7 +840,7 @@ final class WindowManager {
 
     private func focusActive(of column: Column) {
         guard let window = column.active else { return }
-        focusOverride = window.id
+        pendingFocus.request(window.id)
         if let strip = strip(containing: window.id), let loc = strip.locate(window.id) {
             strip.focusedIndex = loc.column
             layout(strip)
@@ -843,9 +850,7 @@ final class WindowManager {
             Mouse.warp(to: CGPoint(x: f.midX, y: f.midY))
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self else { return }
-            if self.focusOverride == window.id { self.focusOverride = nil }
-            self.updateDecorations()
+            self?.updateDecorations()
         }
     }
 
@@ -861,7 +866,8 @@ final class WindowManager {
         guard isRunning else { return }
         // Make sure the model reflects reality before acting on it.
         reconcile()
-        let focusedID = WindowFocus.focusedWindow()?.windowID
+        // A key pressed again before the last focus change landed acts from its target.
+        let focusedID = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         guard let strip = currentStrip(focusedID: focusedID) else { return }
         if let focusedID, let loc = strip.locate(focusedID) {
             strip.focusedIndex = loc.column
@@ -979,16 +985,14 @@ final class WindowManager {
         let here = all.filter { NSScreen.screen(containingAX: $0.frame)?.displayID == strip.displayID }
         let list = here.isEmpty ? all : here
         guard !list.isEmpty else { return }
-        let current = WindowFocus.focusedWindow()?.windowID
+        let current = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         let next = current.flatMap { id in list.firstIndex { $0.id == id } }.map { list[($0 + 1) % list.count] } ?? list[0]
         floatingFocusID = next.id
         floatingFocusFrame = next.frame
-        focusOverride = next.id
+        pendingFocus.request(next.id)
         WindowFocus.focus(next.element, pid: next.pid)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
-            if self.focusOverride == next.id { self.focusOverride = nil }
-            self.updateDecorations()
+            self?.updateDecorations()
         }
         updateDecorations()
     }

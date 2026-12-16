@@ -421,6 +421,32 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(StripLayout.placement(of: left, area: area, screenFrame: screen, otherScreens: [neighbour]), .place)
     }
 
+    /// Placements of three columns whose middle one is focused and full width, on a
+    /// 1920×1080 display with no neighbours.
+    private func placementsAroundFullWidth(overrides: [StripLayout.WidthOverride]) -> [StripLayout.Placement] {
+        let display = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let area = display.insetBy(dx: 10, dy: 10)
+        var cols = specs([0.5, 0.5, 0.5])
+        cols[1].isFullWidth = true
+        cols[1].overrides = overrides
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 955,
+                                    areaWidth: area.width, gap: 10, centerMode: .never, centerRequested: false)
+        return cols.indices.map { i in
+            let rect = CGRect(x: area.minX + r.xs[i] - r.scroll, y: area.minY, width: r.widths[i], height: area.height)
+            return StripLayout.placement(of: rect, area: area, screenFrame: display, otherScreens: [])
+        }
+    }
+
+    func testFullWidthColumnLeavesNoRoomForNeighbours() {
+        XCTAssertEqual(placementsAroundFullWidth(overrides: []), [.park(.left), .place, .park(.right)])
+    }
+
+    func testNeighbourShowsBesideFullWidthColumnThatStaysNarrower() {
+        // Screen Sharing keeps the remote screen's shape: 1738 wide when asked for 1900.
+        XCTAssertEqual(placementsAroundFullWidth(overrides: [.init(requested: 1900, actual: 1738)]),
+                       [.park(.left), .place, .place])
+    }
+
     func testOffscreenColumnsAreParkedOnTheirSide() {
         let farLeft = CGRect(x: -2000, y: 10, width: 485, height: 780)
         let farRight = CGRect(x: 3000, y: 10, width: 485, height: 780)

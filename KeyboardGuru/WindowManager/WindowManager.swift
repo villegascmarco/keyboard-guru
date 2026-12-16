@@ -592,16 +592,12 @@ final class WindowManager {
         strip.centerRequested = false
         let xs = result.xs, widths = result.widths
         let otherScreens = NSScreen.screens.filter { $0 != screen }.map(\.axFrame)
-        // A full-width focused column owns the whole area: everything else is parked.
-        let focusedFull = strip.focusedColumn.map { $0.isFullWidth || $0.widthFraction >= 0.999 } ?? false
 
         for (i, column) in strip.columns.enumerated() {
             let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
             column.windows.forEach { $0.beltFrame = nil; $0.requestedWidth = result.requested[i] }
             for (window, frame) in beltFrames(of: column, in: rect) { window.beltFrame = frame }
-            var placement = StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens)
-            if focusedFull, i != strip.focusedIndex { placement = .park(i < strip.focusedIndex ? .left : .right) }
-            switch placement {
+            switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens) {
             case .place:
                 place(column, in: rect, screen: screen)
             case .park(let side):

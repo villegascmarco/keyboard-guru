@@ -55,4 +55,27 @@ final class SnapBackTests: XCTestCase {
         XCTAssertEqual(snap.check(actual: target, target: target), .settled)
         XCTAssertEqual(snap.check(actual: insisted, target: target), .correct)
     }
+
+    // MARK: - Dropped on another display
+
+    private let displays: [SnapBack.Display] = [
+        .init(id: 1, frame: CGRect(x: -1920, y: 0, width: 1920, height: 1080)),
+        .init(id: 2, frame: CGRect(x: 0, y: 0, width: 1920, height: 1080)),
+        .init(id: 3, frame: CGRect(x: 1920, y: 0, width: 1920, height: 1080)),
+    ]
+
+    func testWindowMostlyOnAnotherDisplayHandsOver() {
+        let dropped = CGRect(x: 1700, y: 100, width: 800, height: 600) // 220 pt on 2, 580 on 3
+        XCTAssertEqual(SnapBack.handoverDisplay(for: dropped, current: 2, displays: displays), 3)
+    }
+
+    func testWindowMostlyOnItsOwnDisplayStays() {
+        let dragged = CGRect(x: 1400, y: 100, width: 800, height: 600) // 520 on 2, 280 on 3
+        XCTAssertNil(SnapBack.handoverDisplay(for: dragged, current: 2, displays: displays))
+    }
+
+    func testWindowOffAllDisplaysStays() {
+        let lost = CGRect(x: 9000, y: 9000, width: 800, height: 600)
+        XCTAssertNil(SnapBack.handoverDisplay(for: lost, current: 2, displays: displays))
+    }
 }

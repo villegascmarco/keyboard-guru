@@ -51,8 +51,9 @@ final class WindowManager {
     private var deferred: [CGWindowID: (window: ManagedWindow, frame: CGRect)] = [:]
     /// True while a user command is laying out, so moves are animated.
     private var animateLayout = false
-    /// Window that is about to receive focus; shown as focused right away.
-    private var focusOverride: CGWindowID?
+    /// Window that is about to receive focus: shown and treated as focused right away,
+    /// while focus reports that still name the previous window are ignored.
+    private var pendingFocus = PendingFocus()
     /// Focused window from the last full decoration pass (reused per frame).
     private var lastFocusedID: CGWindowID?
     /// Strip whose map should be shown after the next layout (set while a shortcut runs).
@@ -157,7 +158,7 @@ final class WindowManager {
         strips.removeAll()
         floatingFocusID = nil
         floatingFocusFrame = nil
-        focusOverride = nil
+        pendingFocus.clear()
         focusBorder.hide()
         dimOverlays.hideAll()
         tabBars.hideAll()
@@ -483,9 +484,25 @@ final class WindowManager {
             scheduleSnapCheck(id)
             return
         }
+        // Still being dragged, even if the pointer rests: wait for the button to come up.
+        if NSEvent.pressedMouseButtons & 1 != 0 {
+            scheduleSnapCheck(id)
+            return
+        }
         guard let actual = window.element.frame else { return }
         let previous = window.actualFrame
         window.actualFrame = actual
+
+        // Dropped mostly on another display: the window joins that display's strip.
+        if !window.isParked, !SnapBack.close(actual, target), let from = strip(containing: id),
+           let toID = SnapBack.handoverDisplay(for: actual, current: from.displayID,
+                                               displays: NSScreen.screens.map { .init(id: $0.displayID, frame: $0.axFrame) }),
+           let to = strips[toID] {
+            Log.write("handover: window \(id) dropped on display \(toID), was on \(from.displayID)")
+            snapBacks[id] = nil
+            move(window, from: from, to: to, width: from.columns[from.locate(id)?.column ?? 0].widthFraction)
+            return
+        }
 
         switch snapBacks[id, default: SnapBack()].check(actual: actual, target: target) {
         case .correct:
@@ -521,6 +538,11 @@ final class WindowManager {
     private func focusDidChange() {
         guard isRunning else { return }
         guard let id = WindowFocus.focusedWindow()?.windowID else {
+            updateDecorations()
+            return
+        }
+        // Our own focus request is still landing: the old window is reported for a moment.
+        if pendingFocus.isStale(id) {
             updateDecorations()
             return
         }
@@ -773,7 +795,8 @@ final class WindowManager {
     private func updateDecorations(refreshFocus: Bool = true) {
         // Overlays would show through the slide; they come back when it lands.
         guard isRunning, !slide.isRunning else { return }
-        let focusedID = refreshFocus ? (focusOverride ?? WindowFocus.focusedWindow()?.windowID) : lastFocusedID
+        let focusedID = refreshFocus ? pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
+            : lastFocusedID
         lastFocusedID = focusedID
         var focusedFrame: CGRect?
         var inactive: [(id: CGWindowID, frame: CGRect)] = []
@@ -833,7 +856,7 @@ final class WindowManager {
 
     private func focusActive(of column: Column) {
         guard let window = column.active else { return }
-        focusOverride = window.id
+        pendingFocus.request(window.id)
         if let strip = strip(containing: window.id), let loc = strip.locate(window.id) {
             strip.focusedIndex = loc.column
             layout(strip)
@@ -843,9 +866,7 @@ final class WindowManager {
             Mouse.warp(to: CGPoint(x: f.midX, y: f.midY))
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
-            guard let self else { return }
-            if self.focusOverride == window.id { self.focusOverride = nil }
-            self.updateDecorations()
+            self?.updateDecorations()
         }
     }
 
@@ -861,7 +882,8 @@ final class WindowManager {
         guard isRunning else { return }
         // Make sure the model reflects reality before acting on it.
         reconcile()
-        let focusedID = WindowFocus.focusedWindow()?.windowID
+        // A key pressed again before the last focus change landed acts from its target.
+        let focusedID = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         guard let strip = currentStrip(focusedID: focusedID) else { return }
         if let focusedID, let loc = strip.locate(focusedID) {
             strip.focusedIndex = loc.column
@@ -979,16 +1001,14 @@ final class WindowManager {
         let here = all.filter { NSScreen.screen(containingAX: $0.frame)?.displayID == strip.displayID }
         let list = here.isEmpty ? all : here
         guard !list.isEmpty else { return }
-        let current = WindowFocus.focusedWindow()?.windowID
+        let current = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         let next = current.flatMap { id in list.firstIndex { $0.id == id } }.map { list[($0 + 1) % list.count] } ?? list[0]
         floatingFocusID = next.id
         floatingFocusFrame = next.frame
-        focusOverride = next.id
+        pendingFocus.request(next.id)
         WindowFocus.focus(next.element, pid: next.pid)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self else { return }
-            if self.focusOverride == next.id { self.focusOverride = nil }
-            self.updateDecorations()
+            self?.updateDecorations()
         }
         updateDecorations()
     }
@@ -1018,12 +1038,18 @@ final class WindowManager {
               let column = strip.focusedColumn, let window = column.active else { return }
         let targetScreen = screens[(index + 1) % screens.count]
         guard let target = strips[targetScreen.displayID] else { return }
-        let width = column.widthFraction
+        move(window, from: strip, to: target, width: column.widthFraction)
+    }
+
+    /// Moves a window into its own new column beside the focused one on another display's
+    /// strip, and focuses it.
+    private func move(_ window: ManagedWindow, from strip: Strip, to target: Strip, width: CGFloat) {
         strip.remove(window.id)
         let newColumn = Column(window: window, width: width)
         target.columns.insert(newColumn, at: min(target.focusedIndex + 1, target.columns.count))
         // Its old frame belongs to the other display: set the new one even if it looks the same.
         window.appliedFrame = nil
+        window.isParked = false
         layout(strip)
         focusActive(of: newColumn)
     }

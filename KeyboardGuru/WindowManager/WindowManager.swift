@@ -484,9 +484,25 @@ final class WindowManager {
             scheduleSnapCheck(id)
             return
         }
+        // Still being dragged, even if the pointer rests: wait for the button to come up.
+        if NSEvent.pressedMouseButtons & 1 != 0 {
+            scheduleSnapCheck(id)
+            return
+        }
         guard let actual = window.element.frame else { return }
         let previous = window.actualFrame
         window.actualFrame = actual
+
+        // Dropped mostly on another display: the window joins that display's strip.
+        if !window.isParked, !SnapBack.close(actual, target), let from = strip(containing: id),
+           let toID = SnapBack.handoverDisplay(for: actual, current: from.displayID,
+                                               displays: NSScreen.screens.map { .init(id: $0.displayID, frame: $0.axFrame) }),
+           let to = strips[toID] {
+            Log.write("handover: window \(id) dropped on display \(toID), was on \(from.displayID)")
+            snapBacks[id] = nil
+            move(window, from: from, to: to, width: from.columns[from.locate(id)?.column ?? 0].widthFraction)
+            return
+        }
 
         switch snapBacks[id, default: SnapBack()].check(actual: actual, target: target) {
         case .correct:
@@ -1022,12 +1038,18 @@ final class WindowManager {
               let column = strip.focusedColumn, let window = column.active else { return }
         let targetScreen = screens[(index + 1) % screens.count]
         guard let target = strips[targetScreen.displayID] else { return }
-        let width = column.widthFraction
+        move(window, from: strip, to: target, width: column.widthFraction)
+    }
+
+    /// Moves a window into its own new column beside the focused one on another display's
+    /// strip, and focuses it.
+    private func move(_ window: ManagedWindow, from strip: Strip, to target: Strip, width: CGFloat) {
         strip.remove(window.id)
         let newColumn = Column(window: window, width: width)
         target.columns.insert(newColumn, at: min(target.focusedIndex + 1, target.columns.count))
         // Its old frame belongs to the other display: set the new one even if it looks the same.
         window.appliedFrame = nil
+        window.isParked = false
         layout(strip)
         focusActive(of: newColumn)
     }

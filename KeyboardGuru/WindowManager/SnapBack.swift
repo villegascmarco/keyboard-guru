@@ -19,6 +19,24 @@ struct SnapBack {
     /// Corrections tried before giving up on a window that keeps changing.
     static let maxAttempts = 2
 
+    struct Display {
+        let id: CGDirectDisplayID
+        let frame: CGRect
+    }
+
+    /// The display the user dropped a window on, when it is not the window's own strip's
+    /// display: the one holding most of the window (more than half of its area). Nil means
+    /// the window stays and is snapped back.
+    static func handoverDisplay(for actual: CGRect, current: CGDirectDisplayID, displays: [Display]) -> CGDirectDisplayID? {
+        let area = actual.width * actual.height
+        guard area > 0 else { return nil }
+        for display in displays where display.id != current {
+            let overlap = display.frame.intersection(actual)
+            if !overlap.isNull, overlap.width * overlap.height > area / 2 { return display.id }
+        }
+        return nil
+    }
+
     /// Corrections tried since the window last matched or was accepted.
     private var attempts = 0
     /// Frame the window had when it was last corrected.

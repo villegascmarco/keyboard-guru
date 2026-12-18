@@ -95,13 +95,45 @@ enum StripLayout {
 
     /// Whether a column rect (AX coordinates) is laid out normally or parked off-screen.
     /// Partly visible columns stay put, cut off by the screen edge, unless they would
-    /// spill onto a neighbouring display.
+    /// spill onto a display in `otherScreens` (see `offLimits`).
     static func placement(of rect: CGRect, area: CGRect, screenFrame: CGRect, otherScreens: [CGRect]) -> Placement {
         let fits = rect.minX >= area.minX - 1 && rect.maxX <= area.maxX + 1
         let spills = otherScreens.contains { $0.intersects(rect) }
         let partlyVisible = rect.intersects(screenFrame) && !spills
         if fits || partlyVisible { return .place }
         return .park(rect.minX < area.minX ? .left : .right)
+    }
+
+    /// The displays a column with these window frames must keep off, because it would show there.
+    /// With separate Spaces, macOS shows a window only on the display holding most of it, cut
+    /// off at the edge: a column may hang over the next display as long as that is its own one,
+    /// or if its windows can be pinned to it (see `WindowPinner`).
+    static func offLimits(for windows: [CGRect], screenFrame: CGRect, otherScreens: [CGRect],
+                          separateSpaces: Bool, canPin: Bool) -> [CGRect] {
+        guard separateSpaces else { return otherScreens }
+        let staysHome = windows.allSatisfy {
+            displayHolding(mostOf: $0, screenFrame: screenFrame, otherScreens: otherScreens) == nil
+        }
+        return staysHome || canPin ? [] : otherScreens
+    }
+
+    /// The display in `otherScreens` that holds more of `frame` than the window's own display,
+    /// if any. Counts from a little less, since apps round their sizes.
+    static func displayHolding(mostOf frame: CGRect, screenFrame: CGRect, otherScreens: [CGRect]) -> CGRect? {
+        func area(on screen: CGRect) -> CGFloat {
+            let part = frame.intersection(screen)
+            return part.isNull ? 0 : part.width * part.height
+        }
+        let own = area(on: screenFrame)
+        return otherScreens.max { area(on: $0) < area(on: $1) }.flatMap { area(on: $0) > own * 0.9 ? $0 : nil }
+    }
+
+    /// The frame a window pinned to its display can have at `frame`, while most of it lies over
+    /// a display whose visible area is `visible`: AppKit makes it fit that one's height.
+    static func pinnedFrame(for frame: CGRect, over visible: CGRect) -> CGRect {
+        let top = max(frame.minY, visible.minY)
+        let bottom = min(frame.maxY, visible.maxY)
+        return CGRect(x: frame.minX, y: top, width: frame.width, height: max(bottom - top, 0))
     }
 
     /// Width of a parked window left showing at the screen edge.

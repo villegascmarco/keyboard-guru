@@ -32,7 +32,7 @@ enum WindowFocus {
     /// The screen that has focus: the focused window's, else the mouse's.
     static func currentScreen() -> NSScreen? {
         if let window = focusedWindow(), let frame = window.frame,
-           let screen = NSScreen.screen(containingAX: frame) {
+           let screen = NSScreen.screen(showing: window.windowID, at: frame) {
             return screen
         }
         return NSScreen.withMouse ?? NSScreen.main
@@ -59,17 +59,14 @@ enum DisplayFocus {
     private static func focus(_ screen: NSScreen, moveMouse: Bool) {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let screenFrame = screen.axFrame
-        let candidates = WindowInfo.onScreen().filter { info in
-            info.layer == 0 && info.pid != ownPID &&
-                info.frame.width > 50 && info.frame.height > 50 &&
-                screenFrame.contains(CGPoint(x: info.frame.midX, y: info.frame.midY))
-        }
-        for info in candidates {
-            if let element = WindowFocus.element(for: info.id, pid: info.pid) {
-                WindowFocus.focus(element, pid: info.pid)
-                if moveMouse { Mouse.warp(to: CGPoint(x: info.frame.midX, y: info.frame.midY)) }
-                return
-            }
+        for info in WindowInfo.onScreen() where info.layer == 0 && info.pid != ownPID {
+            // The part on this display, if the window shows here at all.
+            let visible = info.frame.intersection(screenFrame)
+            guard visible.width > 50, visible.height > 50, NSScreen.screen(showing: info.id, at: info.frame) == screen,
+                  let element = WindowFocus.element(for: info.id, pid: info.pid) else { continue }
+            WindowFocus.focus(element, pid: info.pid)
+            if moveMouse { Mouse.warp(to: CGPoint(x: visible.midX, y: visible.midY)) }
+            return
         }
         // No window there: at least move the pointer so the display is "active".
         Mouse.warp(to: CGPoint(x: screenFrame.midX, y: screenFrame.midY))

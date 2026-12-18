@@ -56,6 +56,16 @@ final class SnapBackTests: XCTestCase {
         XCTAssertEqual(snap.check(actual: insisted, target: target), .correct)
     }
 
+    func testWindowShownOnAnotherDisplayIsCorrectedEvenAtItsTarget() {
+        var snap = SnapBack()
+        for _ in 1...SnapBack.maxAttempts {
+            XCTAssertEqual(snap.check(actual: target, target: target, misplaced: true), .correct)
+            XCTAssertEqual(snap.check(actual: target, target: target), .settled, "a success starts the count again")
+        }
+        XCTAssertEqual(snap.check(actual: target, target: target, misplaced: true), .correct)
+        XCTAssertEqual(snap.check(actual: target, target: target, misplaced: true), .accept, "correcting it changed nothing")
+    }
+
     // MARK: - Dropped on another display
 
     private let displays: [SnapBack.Display] = [

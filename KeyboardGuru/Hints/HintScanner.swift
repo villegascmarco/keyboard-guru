@@ -37,6 +37,7 @@ final class HintScanner {
     /// scan itself can run on a background queue without touching NSScreen /
     /// AppSettings.
     struct Context {
+        let displayID: CGDirectDisplayID
         let screenFrame: CGRect   // AX coordinates
         let primaryFrame: CGRect  // AX coordinates of the menu-bar display
         let frontPID: pid_t?
@@ -46,6 +47,7 @@ final class HintScanner {
 
         /// Call on the main thread.
         init(screen: NSScreen, settings: AppSettings) {
+            displayID = screen.displayID
             screenFrame = screen.axFrame
             primaryFrame = NSScreen.screens.first?.axFrame ?? screen.axFrame
             frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -109,6 +111,9 @@ final class HintScanner {
             guard !visible.isNull, visible.width > 20, visible.height > 20 else {
                 continue
             }
+            // Hangs over this display, but another one shows it: not visible here.
+            if info.layer == 0, !screenFrame.contains(info.frame),
+               let display = WindowSpaces.display(showing: info.id), display != context.displayID { continue }
             if info.layer != 0 {
                 // Menu bar, Dock, floating panels: they occlude but are handled separately.
                 if info.layer > 0 && info.layer < 1000 && info.ownerName != "Dock" && info.ownerName != "Window Server" {

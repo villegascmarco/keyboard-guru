@@ -421,6 +421,84 @@ final class StripLayoutTests: XCTestCase {
         XCTAssertEqual(StripLayout.placement(of: left, area: area, screenFrame: screen, otherScreens: [neighbour]), .place)
     }
 
+    /// Placements of three columns whose middle one is focused and full width, on a
+    /// 1920×1080 display with no neighbours.
+    private func placementsAroundFullWidth(overrides: [StripLayout.WidthOverride]) -> [StripLayout.Placement] {
+        let display = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let area = display.insetBy(dx: 10, dy: 10)
+        var cols = specs([0.5, 0.5, 0.5])
+        cols[1].isFullWidth = true
+        cols[1].overrides = overrides
+        let r = StripLayout.compute(columns: cols, focusedIndex: 1, currentScroll: 955,
+                                    areaWidth: area.width, gap: 10, centerMode: .never, centerRequested: false)
+        return cols.indices.map { i in
+            let rect = CGRect(x: area.minX + r.xs[i] - r.scroll, y: area.minY, width: r.widths[i], height: area.height)
+            return StripLayout.placement(of: rect, area: area, screenFrame: display, otherScreens: [])
+        }
+    }
+
+    func testFullWidthColumnLeavesNoRoomForNeighbours() {
+        XCTAssertEqual(placementsAroundFullWidth(overrides: []), [.park(.left), .place, .park(.right)])
+    }
+
+    func testNeighbourShowsBesideFullWidthColumnThatStaysNarrower() {
+        // Screen Sharing keeps the remote screen's shape: 1738 wide when asked for 1900.
+        XCTAssertEqual(placementsAroundFullWidth(overrides: [.init(requested: 1900, actual: 1738)]),
+                       [.park(.left), .place, .place])
+    }
+
+    // MARK: Hanging over a neighbouring display
+
+    /// A 1920×1080 display with a taller one on its left, as in the report that led to this.
+    private let display = CGRect(x: 2560, y: 0, width: 1920, height: 1080)
+    private let tallLeft = CGRect(x: 0, y: 0, width: 2560, height: 1440)
+
+    /// A column 1738 wide of which `visible` points show at the display's left edge.
+    private func leftColumn(visible: CGFloat) -> CGRect {
+        CGRect(x: display.minX + visible - 1738, y: 40, width: 1738, height: 1030)
+    }
+
+    private func placement(visible: CGFloat, separateSpaces: Bool = true, canPin: Bool) -> StripLayout.Placement {
+        let rect = leftColumn(visible: visible)
+        let offLimits = StripLayout.offLimits(for: [rect], screenFrame: display, otherScreens: [tallLeft],
+                                              separateSpaces: separateSpaces, canPin: canPin)
+        return StripLayout.placement(of: rect, area: display.insetBy(dx: 10, dy: 10), screenFrame: display,
+                                     otherScreens: offLimits)
+    }
+
+    func testColumnMostlyOnItsOwnDisplayMayHangOverTheNextOne() {
+        XCTAssertNil(StripLayout.displayHolding(mostOf: leftColumn(visible: 955), screenFrame: display, otherScreens: [tallLeft]))
+        XCTAssertEqual(placement(visible: 955, canPin: false), .place)
+    }
+
+    func testColumnMostlyOverTheNextDisplayIsPlacedOnlyIfItCanBePinned() {
+        XCTAssertEqual(StripLayout.displayHolding(mostOf: leftColumn(visible: 573), screenFrame: display, otherScreens: [tallLeft]),
+                       tallLeft)
+        XCTAssertEqual(placement(visible: 573, canPin: true), .place)
+        XCTAssertEqual(placement(visible: 573, canPin: false), .park(.left))
+    }
+
+    func testColumnStaysOffTheNextDisplayWhenDisplaysShareSpaces() {
+        XCTAssertEqual(placement(visible: 955, separateSpaces: false, canPin: true), .park(.left))
+    }
+
+    func testColumnWithNothingToShowIsParkedEvenIfItCanBePinned() {
+        XCTAssertEqual(placement(visible: -20, canPin: true), .park(.left))
+    }
+
+    func testAlmostHalfOverTheNextDisplayCountsAsMost() {
+        // 869 is half: a window a few points wider than its column would change hands.
+        XCTAssertNotNil(StripLayout.displayHolding(mostOf: leftColumn(visible: 875), screenFrame: display, otherScreens: [tallLeft]))
+    }
+
+    func testPinnedWindowFitsTheHeightOfTheDisplayItHangsOver() {
+        let frame = CGRect(x: 2160, y: 40, width: 1265, height: 1328)
+        let shorter = CGRect(x: 2560, y: 30, width: 1920, height: 1050)
+        XCTAssertEqual(StripLayout.pinnedFrame(for: frame, over: shorter), CGRect(x: 2160, y: 40, width: 1265, height: 1040))
+        let taller = CGRect(x: 0, y: 30, width: 2560, height: 1410)
+        XCTAssertEqual(StripLayout.pinnedFrame(for: leftColumn(visible: 573), over: taller), leftColumn(visible: 573))
+    }
+
     func testOffscreenColumnsAreParkedOnTheirSide() {
         let farLeft = CGRect(x: -2000, y: 10, width: 485, height: 780)
         let farRight = CGRect(x: 3000, y: 10, width: 485, height: 780)

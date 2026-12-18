@@ -14,6 +14,14 @@ final class ManagedWindow {
     var actualFrame: CGRect?
     /// Whether the window is currently pushed off-screen.
     var isParked = false
+    /// The display to show the window on although most of `appliedFrame` lies over another
+    /// one (see `WindowPinner`). Nil when macOS does so by itself.
+    var pinDisplay: CGDirectDisplayID?
+    /// When the window last couldn't be pinned, or didn't stay so. It is parked instead for a while.
+    var pinRefused: Date?
+    var refusesPin: Bool { pinRefused.map { Date().timeIntervalSince($0) < 30 } ?? false }
+    /// Parked or pinned: left there, the window would be out of reach without the strip.
+    var isOffScreen: Bool { isParked || pinDisplay != nil }
     /// Where the window sits on its strip's belt (AX coordinates), whether or
     /// not it is on screen. Nil for hidden tabs. Drives carousel slides.
     var beltFrame: CGRect?
@@ -27,6 +35,16 @@ final class ManagedWindow {
         self.id = id
         self.element = element
         self.pid = pid
+    }
+
+    /// Moves or resizes the window through `change`, with the window jumping there. An app with
+    /// AXEnhancedUserInterface on glides instead, in view and across other displays.
+    func jump(_ change: (AXUIElement) -> Void) {
+        let app = AX.app(pid)
+        let glides = app.attribute("AXEnhancedUserInterface") as Bool? == true
+        if glides { app.set("AXEnhancedUserInterface", kCFBooleanFalse) }
+        change(element)
+        if glides { app.set("AXEnhancedUserInterface", kCFBooleanTrue) }
     }
 
     var title: String {

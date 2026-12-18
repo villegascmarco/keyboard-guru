@@ -196,6 +196,13 @@ extension NSScreen {
         return best
     }
 
+    /// The screen showing a window at `frame`: not the one holding most of it if the window
+    /// is pinned to its display (see `WindowPinner`).
+    static func screen(showing id: CGWindowID?, at frame: CGRect) -> NSScreen? {
+        let display = id.flatMap(WindowSpaces.display)
+        return screens.first { $0.displayID == display } ?? screen(containingAX: frame)
+    }
+
     static var withMouse: NSScreen? {
         let p = NSEvent.mouseLocation
         return NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) }

@@ -50,12 +50,13 @@ struct SnapBack {
     }
 
     /// Call once the window has settled at `actual` while its target is `target`.
-    mutating func check(actual: CGRect, target: CGRect) -> Verdict {
-        if Self.close(actual, target) {
+    /// `misplaced`: another display than its own shows it, so it isn't settled wherever it is.
+    mutating func check(actual: CGRect, target: CGRect, misplaced: Bool = false) -> Verdict {
+        if !misplaced, Self.close(actual, target) {
             self = SnapBack()
             return .settled
         }
-        if let accepted, Self.close(actual, accepted) {
+        if !misplaced, let accepted, Self.close(actual, accepted) {
             return .settled
         }
         // The last correction changed nothing, or the window keeps changing: give in.

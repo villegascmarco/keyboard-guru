@@ -15,6 +15,8 @@ import QuartzCore
 ///   3. let Core Animation glide the snapshots to their new spots (GPU, full
 ///      refresh rate, clipped to the display),
 ///   4. drop the real windows at their final frames and remove the overlay.
+/// Windows that will be pinned (see `WindowPinner`), or are now, go to their final frames
+/// during step 3 already, hidden, and only show in step 4: they need time to settle there.
 final class SlideTransition {
     struct Move {
         let window: ManagedWindow
@@ -33,6 +35,7 @@ final class SlideTransition {
     var onFinish: (() -> Void)?
     private(set) var isRunning = false
 
+    private let pinner: WindowPinner
     private let snapshotter = WindowSnapshotter()
     private var panel: NSPanel?
     private var container: CALayer?
@@ -63,6 +66,10 @@ final class SlideTransition {
 
     static var isAvailable: Bool { WindowSnapshotter.hasPermission }
 
+    init(pinner: WindowPinner) {
+        self.pinner = pinner
+    }
+
     func prefetch() { snapshotter.prefetch() }
 
     /// Slides `moves` on `screen`. Moves that never touch the screen are
@@ -73,7 +80,7 @@ final class SlideTransition {
         for m in moves {
             let id = m.window.id
             if tracks[id] == nil, pending[id] == nil, !clip.intersects(m.from), !clip.intersects(m.to) {
-                m.window.element.setFrame(m.final)
+                pinner.move(m.window, to: m.final)
                 continue
             }
             if let earlier = pending[id] {
@@ -83,6 +90,7 @@ final class SlideTransition {
                 pending[id] = m
             }
         }
+        pinner.hold(pending.values.map(\.window))
         pendingDuration = duration
         begin(on: screen, clip: clip)
     }
@@ -103,11 +111,11 @@ final class SlideTransition {
     /// Lands everything immediately.
     func finishNow() {
         generation += 1
-        pending.values.forEach { $0.window.element.setFrame($0.final) }
+        pending.values.forEach { pinner.move($0.window, to: $0.final) }
         pending.removeAll()
         pendingBounce = nil
         tracks.values.forEach {
-            $0.window.element.setFrame($0.final)
+            pinner.move($0.window, to: $0.final)
             $0.layer.removeFromSuperlayer()
         }
         tracks.removeAll()
@@ -157,13 +165,18 @@ final class SlideTransition {
         let lag = lags.isEmpty ? 0 : lags[lags.count / 2]
 
         var toHide: [(window: ManagedWindow, size: CGSize?)] = []
+        var toPin: [ManagedWindow] = []
         for m in moves {
             let id = m.window.id
             let resize = m.current.map { $0.size != m.final.size } ?? false
             if let track = tracks[id] {
                 track.to = m.to
                 track.toAlpha = m.toAlpha
-                if track.final.size != m.final.size { m.window.element.setSize(m.final.size) }
+                if pinner.hides(m.window) {
+                    toPin.append(m.window)
+                } else if track.final.size != m.final.size {
+                    m.window.element.setSize(m.final.size)
+                }
                 track.final = m.final
             } else if let image = images[id] {
                 let layer = CALayer()
@@ -175,14 +188,16 @@ final class SlideTransition {
                 layer.opacity = m.fromAlpha
                 container.addSublayer(layer)
                 tracks[id] = Track(window: m.window, layer: layer, to: m.to, toAlpha: m.toAlpha, final: m.final)
-                if let current = m.current, screen.axFrame.insetBy(dx: -1, dy: -1).intersects(current) {
+                if pinner.hides(m.window) {
+                    toPin.append(m.window)
+                } else if let current = m.current, screen.axFrame.insetBy(dx: -1, dy: -1).intersects(current) {
                     toHide.append((m.window, resize ? m.final.size : nil))
                 } else if resize {
                     m.window.element.setSize(m.final.size)
                 }
             } else {
                 // No snapshot in time: just jump this one.
-                m.window.element.setFrame(m.final)
+                pinner.move(m.window, to: m.final)
             }
         }
         CATransaction.commit()
@@ -202,11 +217,17 @@ final class SlideTransition {
         // windows disappear underneath it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
             guard let self, gen == self.generation else { return }
+            self.pinner.hide(toPin)
             for (window, size) in toHide {
-                if let size { window.element.setSize(size) }
-                window.element.setPosition(self.hiddenOrigin)
+                window.jump {
+                    if let size { $0.setSize(size) }
+                    $0.setPosition(self.hiddenOrigin)
+                }
             }
             self.animate(generation: gen, duration: duration, bounce: bounce)
+            for window in toPin {
+                if let final = self.tracks[window.id]?.final { self.pinner.prepare(window, at: final) }
+            }
         }
     }
 
@@ -237,10 +258,10 @@ final class SlideTransition {
     private func land(generation gen: Int) {
         let landed = Array(tracks.values)
         tracks.removeAll()
-        for track in landed { track.window.element.setFrame(track.final) }
+        let wait = landed.map { pinner.move($0.window, to: $0.final) }.max() ?? 0
         // Keep the snapshots up for two more frames while the real windows
         // reach the window server, so there is no flash.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait + 0.035) { [weak self] in
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             landed.forEach { $0.layer.removeFromSuperlayer() }

@@ -48,7 +48,9 @@ final class FocusBorder {
 final class DimOverlays {
     private var panels: [CGWindowID: NSPanel] = [:]
 
-    func update(windows: [(id: CGWindowID, frame: CGRect)]) {
+    /// `visible` is the part of `frame` on the window's own display. A panel that reached
+    /// further could show on the next display instead.
+    func update(windows: [(id: CGWindowID, frame: CGRect, visible: CGRect)]) {
         let wanted = Set(windows.map(\.id))
         for (id, panel) in panels where !wanted.contains(id) {
             panel.orderOut(nil)
@@ -65,7 +67,12 @@ final class DimOverlays {
                 panels[w.id] = p
                 return p
             }()
-            panel.setFrame(Geometry.cocoaRect(fromAX: w.frame), display: false)
+            panel.setFrame(Geometry.cocoaRect(fromAX: w.visible), display: false)
+            // Round the window's own corners only, not where the display's edge cuts it off.
+            var corners: CACornerMask = []
+            if w.visible.minX <= w.frame.minX { corners.formUnion([.layerMinXMinYCorner, .layerMinXMaxYCorner]) }
+            if w.visible.maxX >= w.frame.maxX { corners.formUnion([.layerMaxXMinYCorner, .layerMaxXMaxYCorner]) }
+            panel.contentView?.layer?.maskedCorners = corners
             panel.order(.above, relativeTo: Int(w.id))
         }
     }

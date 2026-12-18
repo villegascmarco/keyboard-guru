@@ -6,7 +6,8 @@ import Combine
 ///
 /// Every display owns a horizontal strip of columns. Columns keep their width;
 /// the strip scrolls so the focused column is always fully visible. Columns
-/// that do not fit are parked just off the screen edge, leaving a sliver.
+/// that fit partly are cut off by the display's edge; the others are parked just
+/// off it, leaving a sliver.
 final class WindowManager {
     private let settings: AppSettings
     private(set) var isRunning = false
@@ -41,7 +42,8 @@ final class WindowManager {
     private let tabBars = TabBars()
     private let stripIndicator = StripIndicator()
     private let animator = WindowAnimator()
-    private let slide = SlideTransition()
+    private let pinner = WindowPinner()
+    private let slide: SlideTransition
     /// Whether snapshot slides can be used for the current command.
     private var useSlide = false
     /// Window state when the current command started (to diff belt spots).
@@ -66,7 +68,7 @@ final class WindowManager {
         let pid: pid_t
         let display: CGDirectDisplayID
         let memory: Strip.ColumnMemory
-        /// Its size, if it was parked off screen when it left.
+        /// Its size, if it was parked or pinned when it left.
         let parkedSize: CGSize?
     }
 
@@ -80,6 +82,12 @@ final class WindowManager {
 
     init(settings: AppSettings) {
         self.settings = settings
+        slide = SlideTransition(pinner: pinner)
+        pinner.onShow = { [weak self] window in
+            self?.scheduleSnapCheck(window.id)
+            self?.updateDecorations()
+        }
+        pinner.onRefused = { [weak self] in self?.layoutAll() }
         animator.onFrame = { [weak self] in self?.updateDecorations(refreshFocus: false) }
         slide.onFinish = { [weak self] in
             self?.updateDecorations()
@@ -142,14 +150,15 @@ final class WindowManager {
         observedWindows.removeAll()
         busyApps.removeAll()
 
-        // Bring every parked window back on screen, including those away from the
-        // strip (minimised, app hidden) that were parked when they left.
+        // Bring every parked or pinned window back on screen, including those away from
+        // the strip (minimised, app hidden) that were so when they left.
         for strip in strips.values {
             guard let screen = screen(for: strip.displayID) else { continue }
-            for window in strip.allWindows where window.isParked {
+            for window in strip.allWindows where window.isOffScreen {
                 unpark(window.element, size: window.appliedFrame?.size, on: screen)
             }
         }
+        pinner.reset()
         for entry in departed.values {
             guard let size = entry.parkedSize, let screen = screen(for: entry.display) else { continue }
             unpark(entry.element, size: size, on: screen)
@@ -170,12 +179,15 @@ final class WindowManager {
         notificationTokens.append((center, token))
     }
 
-    /// Puts a window parked off the edge back on `screen`: centred, at its strip size.
+    /// Puts a parked or pinned window back on `screen`: centred, at its strip size.
     private func unpark(_ element: AXUIElement, size: CGSize?, on screen: NSScreen) {
         let area = screen.axVisibleFrame
         let width = min(size?.width ?? area.width / 2, area.width)
         let height = min(size?.height ?? area.height, area.height)
-        element.setFrame(CGRect(x: area.midX - width / 2, y: area.minY, width: width, height: height))
+        let origin = CGPoint(x: area.midX - width / 2, y: area.minY)
+        // Moved before it is resized, which would show a pinned window on the next display.
+        element.setPosition(origin)
+        element.setFrame(CGRect(origin: origin, size: CGSize(width: width, height: height)))
     }
 
     // MARK: - Strips / displays
@@ -318,23 +330,27 @@ final class WindowManager {
         guard isRunning else { return }
         let scan = tileableWindows()
         syncObservers(for: scan.answered)
-        let liveIDs = Set(scan.windows.map(\.id))
+        let liveIDs = Set(scan.windows.map(\.id)).union(pinner.hiddenIDs)
         var changed = false
 
         // Remove windows that closed, minimised, went fullscreen or left this Space.
         for strip in strips.values {
             for window in strip.allWindows where !liveIDs.contains(window.id) && !scan.unanswered.contains(window.pid) {
-                // A window whose app was just put on the floating list stays where it
-                // is: on screen, not parked off the edge.
-                if window.isParked, isOnFloatingList(window.pid), let screen = screen(for: strip) {
+                // These leave on screen, not parked or pinned: a window whose app was just put on
+                // the floating list, and a pinned one whose app was hidden, as it would come back
+                // on the next display first.
+                let appHidden = NSRunningApplication(processIdentifier: window.pid)?.isHidden == true
+                if window.isOffScreen, isOnFloatingList(window.pid) || (window.pinDisplay != nil && appHidden),
+                   let screen = screen(for: strip) {
                     unpark(window.element, size: window.appliedFrame?.size, on: screen)
                     window.isParked = false
+                    window.pinDisplay = nil
                 }
                 // Still alive (gone fullscreen, minimised, app hidden): remember its column.
                 if window.element.isAlive, let memory = strip.memory(of: window.id) {
                     departed[window.id] = Departed(element: window.element, pid: window.pid, display: strip.displayID,
                                                    memory: memory,
-                                                   parkedSize: window.isParked ? window.appliedFrame?.size : nil)
+                                                   parkedSize: window.isOffScreen ? window.appliedFrame?.size : nil)
                 }
                 strip.remove(window.id)
                 forget(window.id)
@@ -364,7 +380,7 @@ final class WindowManager {
                 continue
             }
             // New windows open beside the focused one; at start, on the display they are on.
-            let ownDisplay = NSScreen.screen(containingAX: found.frame).flatMap { strips[$0.displayID] }
+            let ownDisplay = NSScreen.screen(showing: found.id, at: found.frame).flatMap { strips[$0.displayID] }
             guard let strip = (initial ? ownDisplay : focusStrip ?? ownDisplay) ?? mainStrip else { continue }
             strip.addNewWindow(Column(window: window, width: CGFloat(settings.defaultWidth)),
                                isFocusedWindow: isFocused, initial: initial)
@@ -379,10 +395,25 @@ final class WindowManager {
         if changed || initial {
             layoutAll()
         }
+        checkPins()
+    }
+
+    /// Looks for pinned windows that macOS shows on another display after all (say, after
+    /// the displays slept), and never leaves one hidden.
+    private func checkPins() {
+        guard !slide.isRunning else { return }
+        pinner.showAll(hiddenFor: 1)
+        for window in strips.values.flatMap(\.allWindows) where isMisplaced(window) { scheduleSnapCheck(window.id) }
+    }
+
+    private func isMisplaced(_ window: ManagedWindow) -> Bool {
+        guard let display = window.pinDisplay, !pinner.isHidden(window.id) else { return false }
+        return WindowSpaces.display(showing: window.id) != display
     }
 
     /// Drops the per-window state of a window that left the strip.
     private func forget(_ id: CGWindowID) {
+        pinner.forget(id)
         observedWindows.remove(id)
         snapChecks.removeValue(forKey: id)?.cancel()
         snapBacks[id] = nil
@@ -480,7 +511,7 @@ final class WindowManager {
             return
         }
         // Our own animations and slides are in flight: look again once they land.
-        if animateLayout || slide.isRunning || animator.isAnimating || !deferred.isEmpty {
+        if animateLayout || slide.isRunning || animator.isAnimating || !deferred.isEmpty || pinner.isHidden(id) {
             scheduleSnapCheck(id)
             return
         }
@@ -492,9 +523,13 @@ final class WindowManager {
         guard let actual = window.element.frame else { return }
         let previous = window.actualFrame
         window.actualFrame = actual
+        // AppKit has a say in a pinned window's height, and correcting it would make it blink.
+        var expected = target
+        if window.pinDisplay != nil { expected.size.height = actual.height }
 
-        // Dropped mostly on another display: the window joins that display's strip.
-        if !window.isParked, !SnapBack.close(actual, target), let from = strip(containing: id),
+        // Dropped mostly on another display: the window joins that display's strip. A pinned
+        // one wasn't dropped: dragging a window focuses it, and that ends the pin.
+        if !window.isOffScreen, !SnapBack.close(actual, expected), let from = strip(containing: id),
            let toID = SnapBack.handoverDisplay(for: actual, current: from.displayID,
                                                displays: NSScreen.screens.map { .init(id: $0.displayID, frame: $0.axFrame) }),
            let to = strips[toID] {
@@ -504,19 +539,25 @@ final class WindowManager {
             return
         }
 
-        switch snapBacks[id, default: SnapBack()].check(actual: actual, target: target) {
+        switch snapBacks[id, default: SnapBack()].check(actual: actual, target: expected, misplaced: isMisplaced(window)) {
         case .correct:
             animator.cancel(id)
-            window.element.setFrame(target)
+            pinner.move(window, to: target)
             // Verify once the app has settled; this also refreshes the border.
             scheduleSnapCheck(id)
             return
         case .accept:
+            if window.pinDisplay != nil, isMisplaced(window) || abs(actual.minX - target.minX) > SnapBack.tolerance {
+                Log.write("pin: window \(id) didn't stay on display \(window.pinDisplay ?? 0), parking it")
+                window.pinRefused = Date()
+                if let strip = strip(containing: id) { layout(strip) }
+                return
+            }
             if learnWidth(of: window, actual: actual, target: target) { return }
         case .settled:
             break
         }
-        if previous.map({ !SnapBack.close($0, actual) }) ?? !SnapBack.close(target, actual) { updateDecorations() }
+        if previous.map({ !SnapBack.close($0, actual) }) ?? !SnapBack.close(expected, actual) { updateDecorations() }
     }
 
     /// The app kept a different width than the one we asked for. Remember it so the
@@ -596,8 +637,13 @@ final class WindowManager {
         for (i, column) in strip.columns.enumerated() {
             let rect = CGRect(x: area.minX + xs[i] - strip.scroll, y: area.minY, width: widths[i], height: area.height)
             column.windows.forEach { $0.beltFrame = nil; $0.requestedWidth = result.requested[i] }
-            for (window, frame) in beltFrames(of: column, in: rect) { window.beltFrame = frame }
-            switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: otherScreens) {
+            let frames = beltFrames(of: column, in: rect)
+            for (window, frame) in frames { window.beltFrame = frame }
+            let offLimits = StripLayout.offLimits(
+                for: frames.map(\.frame), screenFrame: screen.axFrame, otherScreens: otherScreens,
+                separateSpaces: NSScreen.screensHaveSeparateSpaces,
+                canPin: pinner.isAvailable && !column.windows.contains(where: \.refusesPin))
+            switch StripLayout.placement(of: rect, area: area, screenFrame: screen.axFrame, otherScreens: offLimits) {
             case .place:
                 place(column, in: rect, screen: screen)
             case .park(let side):
@@ -641,7 +687,17 @@ final class WindowManager {
 
     private func place(_ column: Column, in rect: CGRect, screen: NSScreen) {
         let frames = beltFrames(of: column, in: rect)
-        for (window, frame) in frames { apply(frame, to: window) }
+        let others = NSScreen.screens.filter { $0 != screen }
+        for (window, frame) in frames {
+            if let over = StripLayout.displayHolding(mostOf: frame, screenFrame: screen.axFrame, otherScreens: others.map(\.axFrame)),
+               let other = others.first(where: { $0.axFrame == over }) {
+                let pinned = StripLayout.pinnedFrame(for: frame, over: other.axVisibleFrame)
+                window.beltFrame = pinned
+                apply(pinned, to: window, pinnedTo: screen.displayID)
+            } else {
+                apply(frame, to: window)
+            }
+        }
         guard column.isTabbed, column.windows.count > 1, let tab = frames.first?.frame else { return }
         // The other tabs wait off the right edge at the active tab's size.
         for (i, window) in column.windows.enumerated() where i != column.activeIndex {
@@ -657,8 +713,9 @@ final class WindowManager {
         window.isParked = true
     }
 
-    private func apply(_ frame: CGRect, to window: ManagedWindow) {
+    private func apply(_ frame: CGRect, to window: ManagedWindow, pinnedTo display: CGDirectDisplayID? = nil) {
         window.isParked = false
+        window.pinDisplay = display
         if let last = window.appliedFrame, last.integral == frame.integral { return }
         // A new target: forget what the app insisted on before.
         window.actualFrame = nil
@@ -667,15 +724,15 @@ final class WindowManager {
         if animateLayout, useSlide {
             // Played as part of the carousel slide once the command finishes.
             deferred[window.id] = (window, frame)
-        } else if animateLayout, settings.animateWindows, let from, abs(from.minY - frame.minY) < 1,
+        } else if animateLayout, settings.animateWindows, !pinner.hides(window), let from, abs(from.minY - frame.minY) < 1,
                   isVisible(from) || isVisible(frame) {
             // Fallback without Screen Recording: move the real windows, but only
             // for purely horizontal moves (never up from a bottom-corner park).
             animator.animate(window, from: from, to: frame)
         } else {
-            // Not a command, animations off, a vertical move, or never on screen: jump.
+            // Not a command, animations off, a vertical move, pinned, or never on screen: jump.
             animator.cancel(window.id)
-            window.element.setFrame(frame)
+            pinner.move(window, to: frame)
         }
         window.appliedFrame = frame
     }
@@ -746,7 +803,7 @@ final class WindowManager {
             slide.run(best.moves, on: best.screen, duration: duration)
         }
         // Anything not part of the slide (other displays, hidden tabs) jumps.
-        remaining.values.forEach { $0.window.element.setFrame($0.frame) }
+        remaining.values.forEach { pinner.move($0.window, to: $0.frame) }
         hideDecorationsIfSliding()
     }
 
@@ -795,19 +852,26 @@ final class WindowManager {
             : lastFocusedID
         lastFocusedID = focusedID
         var focusedFrame: CGRect?
-        var inactive: [(id: CGWindowID, frame: CGRect)] = []
+        var inactive: [(id: CGWindowID, frame: CGRect, visible: CGRect)] = []
         var bars: [(column: Column, frame: CGRect)] = []
 
         for strip in strips.values {
+            guard let screenFrame = screen(for: strip)?.axFrame else { continue }
             for column in strip.columns {
-                for window in column.windows where !window.isParked {
+                for window in column.windows where !window.isParked && !pinner.isHidden(window.id) {
                     guard let frame = displayFrame(of: window, refresh: refreshFocus) else { continue }
-                    if window.id == focusedID { focusedFrame = frame } else { inactive.append((window.id, frame)) }
+                    let visible = frame.intersection(screenFrame)
+                    if window.id == focusedID {
+                        focusedFrame = frame
+                    } else if !visible.isEmpty {
+                        inactive.append((window.id, frame, visible))
+                    }
                 }
-                if column.isTabbed, column.windows.count > 1, let active = column.active,
-                   !active.isParked, let frame = displayFrame(of: active, refresh: refreshFocus) {
-                    bars.append((column, CGRect(x: frame.minX, y: frame.minY - Self.tabInset,
-                                                width: frame.width, height: TabBars.height)))
+                if column.isTabbed, column.windows.count > 1, let active = column.active, !active.isParked,
+                   !pinner.isHidden(active.id), let frame = displayFrame(of: active, refresh: refreshFocus) {
+                    let bar = CGRect(x: frame.minX, y: frame.minY - Self.tabInset, width: frame.width, height: TabBars.height)
+                        .intersection(screenFrame)
+                    if !bar.isEmpty { bars.append((column, bar)) }
                 }
             }
         }
@@ -1046,6 +1110,7 @@ final class WindowManager {
         // Its old frame belongs to the other display: set the new one even if it looks the same.
         window.appliedFrame = nil
         window.isParked = false
+        window.pinDisplay = nil
         layout(strip)
         focusActive(of: newColumn)
     }

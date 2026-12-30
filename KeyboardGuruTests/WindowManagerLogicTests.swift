@@ -189,6 +189,66 @@ final class StripModelTests: XCTestCase {
         XCTAssertEqual(s.columns[1].windows.map(\.id), [2, 3])
     }
 
+    // MARK: Displays that drop out and come back
+
+    private func ids(_ s: Strip) -> [[CGWindowID]] { s.columns.map { $0.windows.map(\.id) } }
+
+    func testColumnsReturnWithTheirDisplay() {
+        let main = strip([[1], [2]])
+        let side = Strip(displayID: 2)
+        side.columns = strip([[3, 4], [5]]).columns
+        side.columns[0].isTabbed = true
+        side.columns[1].widthFraction = 0.7
+        side.focusedIndex = 1
+        main.focusedIndex = 1
+
+        main.shelter(side)
+        XCTAssertEqual(ids(main), [[1], [2], [3, 4], [5]])
+        XCTAssertEqual(ids(side), [])
+
+        side.reclaim(from: main)
+        XCTAssertEqual(ids(main), [[1], [2]])
+        XCTAssertEqual(ids(side), [[3, 4], [5]])
+        XCTAssertTrue(side.columns[0].isTabbed)
+        XCTAssertEqual(side.columns[1].widthFraction, 0.7)
+        XCTAssertEqual(side.focusedIndex, 1)
+        XCTAssertEqual(main.focusedIndex, 1)
+    }
+
+    func testReclaimKeepsFocusOnTheSameColumn() {
+        let main = strip([[1], [2]])
+        let side = Strip(displayID: 2)
+        side.columns = strip([[3]]).columns
+        main.shelter(side)
+        main.columns.swapAt(0, 2) // 3, 2, 1
+        main.focusedIndex = 2
+        side.reclaim(from: main)
+        XCTAssertEqual(ids(main), [[2], [1]])
+        XCTAssertEqual(main.focusedIndex, 1)
+    }
+
+    func testColumnsFindTheirOwnDisplayAfterTwoDropOut() {
+        let a = Strip(displayID: 2), b = Strip(displayID: 3), c = Strip(displayID: 4)
+        a.columns = strip([[1]]).columns
+        b.columns = strip([[2]]).columns
+        c.columns = strip([[3]]).columns
+        b.shelter(a)
+        c.shelter(b)
+        XCTAssertEqual(ids(c), [[3], [2], [1]])
+        b.reclaim(from: c)
+        XCTAssertEqual(ids(b), [[2]])
+        a.reclaim(from: c)
+        XCTAssertEqual(ids(a), [[1]])
+        XCTAssertEqual(ids(c), [[3]])
+    }
+
+    func testLockedOrSwitchedOutSessionIsAway() {
+        XCTAssertFalse(UserSession.isAway(["kCGSSessionOnConsoleKey": true]))
+        XCTAssertTrue(UserSession.isAway(["kCGSSessionOnConsoleKey": true, "CGSSessionScreenIsLocked": true]))
+        XCTAssertTrue(UserSession.isAway(["kCGSSessionOnConsoleKey": false]))
+        XCTAssertFalse(UserSession.isAway([:]))
+    }
+
     func testRemoveUnknownIsNoop() {
         let s = strip([[1]])
         XCTAssertNil(s.remove(42))

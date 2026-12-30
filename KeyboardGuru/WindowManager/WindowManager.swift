@@ -13,6 +13,17 @@ final class WindowManager {
     private(set) var isRunning = false
 
     private var strips: [CGDirectDisplayID: Strip] = [:]
+    /// Strips of displays that went away, without their columns, which moved to the main display
+    /// (see `Column.home`) and return with the display.
+    private var awayStrips: [CGDirectDisplayID: Strip] = [:]
+    /// Set while the arrangement is frozen because the screen is locked, until `resume()`.
+    private var isFrozen = false
+    /// When windows first seemed destroyed while still on screen (see `isLocking`).
+    private var lockSuspected: Date?
+    /// After unlocking, when to stop waiting for windows that don't answer yet.
+    private var resumeDeadline: Date?
+    /// Until then macOS may move windows between displays by itself: they are put back, not handed over.
+    private var displaysSettleBy = Date.distantPast
     /// Windows the user floated with "Toggle float".
     private var floating = Set<CGWindowID>()
     private var departed: [CGWindowID: Departed] = [:]
@@ -77,6 +88,9 @@ final class WindowManager {
     /// How long an app that didn't answer is left alone: every question costs a full AX timeout.
     private let busyBackoff: TimeInterval = 5
     private let maxObserverAttempts = 3
+    private let resumeTimeout: TimeInterval = 5
+    private let lockSuspicionTimeout: TimeInterval = 1
+    private let displaySettleTime: TimeInterval = 5
     /// Room a tabbed column leaves above its window for the tab bar.
     private static let tabInset = TabBars.height + 4
 
@@ -101,6 +115,8 @@ final class WindowManager {
     func start() {
         guard !isRunning else { return }
         guard AX.isTrusted else { AX.promptIfNeeded(); return }
+        // No windows to find yet; `AppController` keeps trying.
+        guard !UserSession.isAway else { return }
         isRunning = true
         rebuildStrips()
         reconcile(initial: true)
@@ -114,8 +130,14 @@ final class WindowManager {
         }
         observe(NSWorkspace.didActivateApplicationNotification, in: workspace) { [weak self] in self?.focusDidChange() }
         observe(NSApplication.didChangeScreenParametersNotification, in: .default) { [weak self] in
-            self?.rebuildStrips()
-            self?.layoutAll()
+            guard let self, !self.freezeIfAway() else { return }
+            self.rebuildStrips()
+            self.layoutAll()
+        }
+        // The timer would notice too, only later.
+        observe(NSWorkspace.sessionDidBecomeActiveNotification, in: workspace) { [weak self] in self?.scheduleReconcile() }
+        observe(Notification.Name("com.apple.screenIsUnlocked"), in: DistributedNotificationCenter.default()) { [weak self] in
+            self?.scheduleReconcile()
         }
 
         reconcileTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
@@ -165,6 +187,10 @@ final class WindowManager {
         }
         departed.removeAll()
         strips.removeAll()
+        awayStrips.removeAll()
+        isFrozen = false
+        lockSuspected = nil
+        resumeDeadline = nil
         floatingFocusID = nil
         floatingFocusFrame = nil
         pendingFocus.clear()
@@ -194,16 +220,33 @@ final class WindowManager {
 
     private func rebuildStrips() {
         let ids = Set(NSScreen.screens.map(\.displayID))
-        var orphans: [Column] = []
-        for (id, strip) in strips where !ids.contains(id) {
-            orphans.append(contentsOf: strip.columns)
-            strips[id] = nil
+        // Without any display there is nowhere to move columns: wait for one.
+        guard !ids.isEmpty, ids != Set(strips.keys) else { return }
+        let gone = strips.filter { !ids.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value)
+        for strip in gone {
+            strips[strip.displayID] = nil
+            awayStrips[strip.displayID] = strip
         }
-        for id in ids where strips[id] == nil {
-            strips[id] = Strip(displayID: id)
+        let returned = ids.filter { strips[$0] == nil }
+        for id in returned {
+            strips[id] = awayStrips.removeValue(forKey: id) ?? Strip(displayID: id)
         }
-        // Columns of a display that went away move to the main display.
-        if !orphans.isEmpty { mainStrip?.columns.append(contentsOf: orphans) }
+        // Columns of a display that went away move to the main display, and back when it
+        // returns: some displays drop out for a few seconds whenever they wake.
+        for strip in gone { mainStrip?.shelter(strip) }
+        for id in returned {
+            guard let strip = strips[id] else { continue }
+            for other in strips.values where other !== strip { strip.reclaim(from: other) }
+        }
+        Log.write("displays: now \(ids.sorted()), gone \(gone.map(\.displayID)), new or back \(returned.sorted())")
+        forgetAppliedFrames()
+    }
+
+    /// macOS moved windows on its own (displays came or went): have the next layout set every
+    /// frame again, and don't take its moves for the user's.
+    private func forgetAppliedFrames() {
+        strips.values.flatMap(\.allWindows).forEach { $0.appliedFrame = nil }
+        displaysSettleBy = Date().addingTimeInterval(displaySettleTime)
     }
 
     private func screen(for displayID: CGDirectDisplayID) -> NSScreen? {
@@ -325,12 +368,67 @@ final class WindowManager {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
+    /// Whether the screen is locked (see `UserSession.isAway`). The arrangement then stays as it
+    /// is until `resume()`: windows only seem to be gone, and can't be moved.
+    private func freezeIfAway() -> Bool {
+        guard UserSession.isAway else { return false }
+        if !isFrozen { Log.write("wm: screen locked, keeping the arrangement") }
+        isFrozen = true
+        lockSuspected = nil
+        resumeDeadline = nil
+        return true
+    }
+
+    /// Whether the screen may be locking right now: windows start to look destroyed some 50 ms
+    /// before macOS says it is locked. A window that really closed leaves the screen as well,
+    /// so one that didn't gets a moment before it is believed to be gone.
+    private func isLocking(liveIDs: Set<CGWindowID>, unanswered: Set<pid_t>) -> Bool {
+        let destroyed = strips.values.flatMap(\.allWindows).filter {
+            !liveIDs.contains($0.id) && !unanswered.contains($0.pid) && !$0.element.isAlive
+        }
+        guard !destroyed.isEmpty, !Set(WindowInfo.onScreen().map(\.id)).isDisjoint(with: destroyed.map(\.id)) else {
+            lockSuspected = nil
+            return false
+        }
+        let since = lockSuspected ?? Date()
+        lockSuspected = since
+        return Date().timeIntervalSince(since) < lockSuspicionTimeout
+    }
+
+    /// Picks up where the lock froze things. Returns false while windows don't answer yet.
+    private func resume() -> Bool {
+        let deadline = resumeDeadline ?? Date().addingTimeInterval(resumeTimeout)
+        resumeDeadline = deadline
+        let windows = strips.values.flatMap(\.allWindows)
+        if Date() < deadline {
+            // Windows that are on screen, but still seem destroyed.
+            let onScreen = Set(WindowInfo.onScreen().map(\.id))
+            if windows.contains(where: { onScreen.contains($0.id) && busyApps[$0.pid] == nil && !$0.element.isAlive }) {
+                scheduleReconcile(after: 0.2)
+                return false
+            }
+        }
+        Log.write("wm: screen unlocked, arrangement of \(windows.count) windows kept")
+        isFrozen = false
+        resumeDeadline = nil
+        rebuildStrips()
+        forgetAppliedFrames()
+        return true
+    }
+
     /// Syncs the model with the windows that actually exist.
     private func reconcile(initial: Bool = false) {
-        guard isRunning else { return }
+        guard isRunning, !freezeIfAway() else { return }
+        let resuming = isFrozen
+        if resuming, !resume() { return }
         let scan = tileableWindows()
         syncObservers(for: scan.answered)
         let liveIDs = Set(scan.windows.map(\.id)).union(pinner.hiddenIDs)
+        // Change nothing yet and look again in a moment.
+        if !resuming, isLocking(liveIDs: liveIDs, unanswered: scan.unanswered) {
+            scheduleReconcile(after: 0.1)
+            return
+        }
         var changed = false
 
         // Remove windows that closed, minimised, went fullscreen or left this Space.
@@ -392,7 +490,7 @@ final class WindowManager {
         if initial, let id = focusedID, let strip = strip(containing: id), let loc = strip.locate(id) {
             strip.focusedIndex = loc.column
         }
-        if changed || initial {
+        if changed || initial || resuming {
             layoutAll()
         }
         checkPins()
@@ -506,6 +604,8 @@ final class WindowManager {
     /// back if it was moved. Gives up when the app refuses (minimum sizes, cell rounding).
     private func snapCheck(_ id: CGWindowID) {
         snapChecks[id] = nil
+        // `resume()` puts every window back.
+        guard !isFrozen, !freezeIfAway() else { return }
         guard isRunning, let window = managedWindow(id), !floating.contains(id), let target = window.appliedFrame else {
             snapBacks[id] = nil
             return
@@ -529,7 +629,7 @@ final class WindowManager {
 
         // Dropped mostly on another display: the window joins that display's strip. A pinned
         // one wasn't dropped: dragging a window focuses it, and that ends the pin.
-        if !window.isOffScreen, !SnapBack.close(actual, expected), let from = strip(containing: id),
+        if Date() >= displaysSettleBy, !window.isOffScreen, !SnapBack.close(actual, expected), let from = strip(containing: id),
            let toID = SnapBack.handoverDisplay(for: actual, current: from.displayID,
                                                displays: NSScreen.screens.map { .init(id: $0.displayID, frame: $0.axFrame) }),
            let to = strips[toID] {
@@ -577,7 +677,7 @@ final class WindowManager {
 
     /// Called when the user focuses a window by any means (click, ⌘-Tab…).
     private func focusDidChange() {
-        guard isRunning else { return }
+        guard isRunning, !isFrozen, !freezeIfAway() else { return }
         guard let id = WindowFocus.focusedWindow()?.windowID else {
             updateDecorations()
             return
@@ -605,7 +705,7 @@ final class WindowManager {
     // MARK: - Layout
 
     private func layoutAll() {
-        guard isRunning else { return }
+        guard isRunning, !isFrozen, !freezeIfAway() else { return }
         strips.values.forEach { layout($0, decorate: false) }
         updateDecorations()
     }
@@ -942,6 +1042,7 @@ final class WindowManager {
         guard isRunning else { return }
         // Make sure the model reflects reality before acting on it.
         reconcile()
+        guard !isFrozen else { return }
         // A key pressed again before the last focus change landed acts from its target.
         let focusedID = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         guard let strip = currentStrip(focusedID: focusedID) else { return }

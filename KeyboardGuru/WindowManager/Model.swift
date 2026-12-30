@@ -61,6 +61,8 @@ final class Column {
     var widthFraction: CGFloat
     var isFullWidth = false
     var isTabbed = false
+    /// The display it belongs to, while that is away and another one shows the column.
+    var home: CGDirectDisplayID?
 
     init(window: ManagedWindow, width: CGFloat) {
         windows = [window]
@@ -192,6 +194,29 @@ final class Strip {
         }
         if isFocusedWindow { focusedIndex = c }
         return true
+    }
+
+    /// Takes in the columns of `strip`, whose display went away.
+    func shelter(_ strip: Strip) {
+        for column in strip.columns where column.home == nil { column.home = strip.displayID }
+        columns.append(contentsOf: strip.columns)
+        strip.columns.removeAll()
+        clampFocus()
+    }
+
+    /// Takes back the columns of this strip that `other` sheltered while its display was
+    /// away. Both strips keep their focused column where they can.
+    func reclaim(from other: Strip) {
+        let mine = other.columns.filter { $0.home == displayID }
+        guard !mine.isEmpty else { return }
+        let focused = other.focusedColumn
+        let before = other.columns.prefix(other.focusedIndex).filter { $0.home != displayID }.count
+        other.columns.removeAll { $0.home == displayID }
+        other.focusedIndex = other.columns.firstIndex { $0 === focused } ?? before
+        other.clampFocus()
+        mine.forEach { $0.home = nil }
+        columns.append(contentsOf: mine)
+        clampFocus()
     }
 
     /// Removes a window, deleting its column if it becomes empty.

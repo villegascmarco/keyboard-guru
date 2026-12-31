@@ -172,6 +172,9 @@ extension NSScreen {
         (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
     }
 
+    /// Stays the same for a physical display across restarts and reconnects.
+    var displayUUID: String? { WindowSpaces.uuid(of: displayID) }
+
     /// Full frame in AX coordinates.
     var axFrame: CGRect { Geometry.axRect(fromCocoa: frame) }
 

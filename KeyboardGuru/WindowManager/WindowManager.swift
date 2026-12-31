@@ -24,6 +24,16 @@ final class WindowManager {
     private var resumeDeadline: Date?
     /// Until then macOS may move windows between displays by itself: they are put back, not handed over.
     private var displaysSettleBy = Date.distantPast
+    /// Connected displays, and those among them that the user switched the window manager off
+    /// for. The latter have no strip, and their windows are left alone.
+    private var connected = Set<CGDirectDisplayID>()
+    private var offDisplays = Set<CGDirectDisplayID>()
+    private var loose = LooseWindows()
+    /// Until then a loose window on another display is taken to be there because its own dropped out.
+    private var looseSettleBy = Date.distantPast
+    /// Whether the focused window is on a display that is off, where window shortcuts are not ours.
+    private var isFocusOff = false
+    var onFocusOffChange: ((Bool) -> Void)?
     /// Windows the user floated with "Toggle float".
     private var floating = Set<CGWindowID>()
     private var departed: [CGWindowID: Departed] = [:]
@@ -91,6 +101,10 @@ final class WindowManager {
     private let resumeTimeout: TimeInterval = 5
     private let lockSuspicionTimeout: TimeInterval = 1
     private let displaySettleTime: TimeInterval = 5
+    /// How long a display that is off may drop out before its windows are arranged where they went.
+    private let looseSettleTime: TimeInterval = 15
+    /// macOS takes a moment to say which display shows a window we just moved.
+    private let releaseSettleTime: TimeInterval = 1
     /// Room a tabbed column leaves above its window for the tab bar.
     private static let tabInset = TabBars.height + 4
 
@@ -132,6 +146,7 @@ final class WindowManager {
         observe(NSApplication.didChangeScreenParametersNotification, in: .default) { [weak self] in
             guard let self, !self.freezeIfAway() else { return }
             self.rebuildStrips()
+            self.scheduleReconcile(after: 0.25)
             self.layoutAll()
         }
         // The timer would notice too, only later.
@@ -147,7 +162,11 @@ final class WindowManager {
         // Settings apply live: lay out again whenever one changes.
         settings.objectWillChange
             .debounce(for: .milliseconds(50), scheduler: RunLoop.main)
-            .sink { [weak self] in self?.layoutAll() }
+            .sink { [weak self] in
+                guard let self, self.isRunning, !self.isFrozen, !self.freezeIfAway() else { return }
+                if self.rebuildStrips() { self.reconcile() }
+                self.layoutAll()
+            }
             .store(in: &cancellables)
     }
 
@@ -188,6 +207,11 @@ final class WindowManager {
         departed.removeAll()
         strips.removeAll()
         awayStrips.removeAll()
+        connected.removeAll()
+        offDisplays.removeAll()
+        loose.removeAll()
+        looseSettleBy = .distantPast
+        setFocusOff(false)
         isFrozen = false
         lockSuspected = nil
         resumeDeadline = nil
@@ -218,10 +242,35 @@ final class WindowManager {
 
     // MARK: - Strips / displays
 
-    private func rebuildStrips() {
-        let ids = Set(NSScreen.screens.map(\.displayID))
+    /// Gives every connected display that is on a strip. Returns whether anything changed.
+    @discardableResult
+    private func rebuildStrips() -> Bool {
+        let screens = NSScreen.screens
+        let nowConnected = Set(screens.map(\.displayID))
+        let off = Set(screens.filter { !settings.usesWindowManager(on: $0.displayUUID) }.map(\.displayID))
+        let ids = nowConnected.subtracting(off)
+        let displaysChanged = nowConnected != connected
         // Without any display there is nowhere to move columns: wait for one.
-        guard !ids.isEmpty, ids != Set(strips.keys) else { return }
+        guard !nowConnected.isEmpty, displaysChanged || ids != Set(strips.keys) else { return false }
+        if displaysChanged {
+            let lostOff = !offDisplays.subtracting(nowConnected).isEmpty
+            holdLoose(for: lostOff ? looseSettleTime : displaySettleTime)
+        }
+        connected = nowConnected
+        offDisplays = off
+
+        let switchedOff = strips.values.filter { off.contains($0.displayID) }
+        if !switchedOff.isEmpty {
+            holdLoose(for: releaseSettleTime)
+            // Land slides and animations first, so nothing moves a window after it is put back.
+            slide.finishNow()
+            animator.finishAll()
+        }
+        for strip in switchedOff {
+            release(strip, on: screen(for: strip))
+            strip.allWindows.forEach { loose.insert($0.id, on: strip.displayID) }
+            strips[strip.displayID] = nil
+        }
         let gone = strips.filter { !ids.contains($0.key) }.sorted { $0.key < $1.key }.map(\.value)
         for strip in gone {
             strips[strip.displayID] = nil
@@ -231,15 +280,24 @@ final class WindowManager {
         for id in returned {
             strips[id] = awayStrips.removeValue(forKey: id) ?? Strip(displayID: id)
         }
-        // Columns of a display that went away move to the main display, and back when it
-        // returns: some displays drop out for a few seconds whenever they wake.
-        for strip in gone { mainStrip?.shelter(strip) }
+        // Columns of a display that went away move to the main strip, and back when it
+        // returns: some displays drop out for a few seconds whenever they wake. If all that
+        // is left is off, the columns wait on their strip, with their windows in reach.
+        for strip in gone {
+            if let mainStrip { mainStrip.shelter(strip) } else { release(strip, on: screens.first) }
+        }
         for id in returned {
             guard let strip = strips[id] else { continue }
-            for other in strips.values where other !== strip { strip.reclaim(from: other) }
+            for other in strips.values where other !== strip {
+                strip.reclaim(from: other)
+                // Joined another strip while this one waited.
+                other.allWindows.forEach { strip.remove($0.id) }
+            }
         }
-        Log.write("displays: now \(ids.sorted()), gone \(gone.map(\.displayID)), new or back \(returned.sorted())")
-        forgetAppliedFrames()
+        Log.write("displays: now \(nowConnected.sorted()), off \(off.sorted()), gone \(gone.map(\.displayID)), "
+            + "new or back \(returned.sorted())")
+        if displaysChanged { forgetAppliedFrames() }
+        return true
     }
 
     /// macOS moved windows on its own (displays came or went): have the next layout set every
@@ -257,9 +315,85 @@ final class WindowManager {
         screen(for: strip.displayID)
     }
 
-    /// The strip of the display with the menu bar.
+    /// The strip of the display with the menu bar, or the first one there is if that display is off.
     private var mainStrip: Strip? {
         NSScreen.screens.first.flatMap { strips[$0.displayID] }
+            ?? NSScreen.ordered.lazy.compactMap { self.strips[$0.displayID] }.first
+    }
+
+    /// Hands the strip's windows back to the user: those parked or pinned return on `screen`.
+    /// The strip keeps its columns, which the caller drops or keeps for later.
+    private func release(_ strip: Strip, on screen: NSScreen?) {
+        for window in strip.allWindows {
+            if window.isOffScreen, let screen {
+                unpark(window.element, size: window.appliedFrame?.size, on: screen)
+            }
+            window.isParked = false
+            window.pinDisplay = nil
+            window.appliedFrame = nil
+            forget(window.id)
+        }
+        for (id, entry) in departed where entry.display == strip.displayID {
+            if let size = entry.parkedSize, let screen { unpark(entry.element, size: size, on: screen) }
+            departed[id] = nil
+        }
+    }
+
+    // MARK: - Displays that are off
+
+    /// Whether the focused window is on a display the window manager is off for.
+    private func focusIsOnOffDisplay() -> Bool {
+        guard !offDisplays.isEmpty, let window = WindowFocus.focusedWindow(), let id = window.windowID,
+              strip(containing: id) == nil, let frame = window.frame,
+              let screen = NSScreen.screen(showing: id, at: frame) else { return false }
+        return offDisplays.contains(screen.displayID)
+    }
+
+    private func setFocusOff(_ off: Bool) {
+        guard off != isFocusOff else { return }
+        isFocusOff = off
+        onFocusOffChange?(off)
+    }
+
+    /// Takes a window off its strip and leaves it to the user on `display`, which is off.
+    private func letGo(_ window: ManagedWindow, from strip: Strip, on display: CGDirectDisplayID) {
+        strip.remove(window.id)
+        window.isParked = false
+        window.pinDisplay = nil
+        forget(window.id)
+        loose.insert(window.id, on: display)
+        holdLoose(for: releaseSettleTime)
+        layout(strip)
+        // Watches the window again, to notice when it is dragged back.
+        scheduleReconcile(after: 0.3)
+    }
+
+    /// "Send window to next display" for a window on a display that is off.
+    private func sendFromOffDisplay() {
+        guard let element = WindowFocus.focusedWindow(), let id = element.windowID, let frame = element.frame,
+              let screen = NSScreen.screen(showing: id, at: frame),
+              let targetScreen = nextScreen(after: screen) else { return }
+        var pid: pid_t = 0
+        if let target = strips[targetScreen.displayID], loose.contains(id),
+           AXUIElementGetPid(element, &pid) == .success {
+            loose.remove(id)
+            let column = Column(window: ManagedWindow(id: id, element: element, pid: pid), width: CGFloat(settings.defaultWidth))
+            animatedCommand(on: target) { insert(column, into: target) }
+        } else {
+            holdLoose(for: releaseSettleTime)
+            unpark(element, size: frame.size, on: targetScreen)
+            followWithMouse(to: targetScreen)
+        }
+        scheduleReconcile(after: 0.3)
+    }
+
+    private func holdLoose(for time: TimeInterval) {
+        looseSettleBy = max(looseSettleBy, Date().addingTimeInterval(time))
+    }
+
+    private func followWithMouse(to screen: NSScreen) {
+        guard settings.mouseFollowsFocus else { return }
+        Mouse.warp(to: CGPoint(x: screen.axVisibleFrame.midX, y: screen.axVisibleFrame.midY))
     }
 
     private func strip(containing id: CGWindowID) -> Strip? {
@@ -352,7 +486,12 @@ final class WindowManager {
     /// floating-listed app), in a stable order.
     private func floatingWindows() -> [FoundWindow] {
         scanWindows(subroles: [kAXStandardWindowSubrole, "AXUnknown"]).windows
-            .filter { strip(containing: $0.id) == nil }
+            .filter { window in
+                guard strip(containing: window.id) == nil else { return false }
+                guard !offDisplays.isEmpty else { return true }
+                return !loose.contains(window.id)
+                    && NSScreen.screen(showing: window.id, at: window.frame).map { !offDisplays.contains($0.displayID) } ?? true
+            }
             .sorted { $0.id < $1.id }
     }
 
@@ -464,8 +603,12 @@ final class WindowManager {
 
         let known = Set(strips.values.flatMap { $0.allWindows.map(\.id) })
         var newOnes = scan.windows.filter { !known.contains($0.id) }
-        // At start, keep the order the windows have on screen.
-        if initial { newOnes.sort { $0.frame.minX < $1.frame.minX } }
+        // At start, or when a display is switched on, keep the order the windows have on screen.
+        let emptyStrips = Set(strips.values.filter(\.columns.isEmpty).map(\.displayID))
+        if initial || !loose.ids.isEmpty { newOnes.sort { $0.frame.minX < $1.frame.minX } }
+        if scan.unanswered.isEmpty { loose.keepOnly(Set(newOnes.map(\.id))) }
+        let dragging = NSEvent.pressedMouseButtons & 1 != 0
+        let looseWait = dragging || Date() < looseSettleBy
         let focusedID = WindowFocus.focusedWindow()?.windowID
         let focusStrip = focusedID.flatMap { strip(containing: $0) }
 
@@ -477,15 +620,25 @@ final class WindowManager {
                 changed = true
                 continue
             }
-            // New windows open beside the focused one; at start, on the display they are on.
-            let ownDisplay = NSScreen.screen(showing: found.id, at: found.frame).flatMap { strips[$0.displayID] }
-            guard let strip = (initial ? ownDisplay : focusStrip ?? ownDisplay) ?? mainStrip else { continue }
-            strip.addNewWindow(Column(window: window, width: CGFloat(settings.defaultWidth)),
-                               isFocusedWindow: isFocused, initial: initial)
+            let display = NSScreen.screen(showing: found.id, at: found.frame)?.displayID
+            let verdict = loose.check(found.id, on: display, off: offDisplays, waiting: looseWait)
+            if verdict == .leave {
+                observeWindow(id: found.id, element: found.element, pid: found.pid)
+                continue
+            }
+            // New windows open beside the focused one; at start, and when they come from a display
+            // that is or was off, on the display they are on.
+            let ownDisplay = display.flatMap { strips[$0] }
+            let stays = initial || verdict == .join
+            guard let strip = (stays ? ownDisplay : focusStrip ?? ownDisplay) ?? mainStrip else { continue }
+            strip.addNewWindow(Column(window: window, width: CGFloat(settings.defaultWidth)), isFocusedWindow: isFocused,
+                               initial: initial || (verdict == .join && emptyStrips.contains(strip.displayID)))
             changed = true
         }
         // Every pass, so windows that joined before their app could be observed are covered too.
-        strips.values.flatMap(\.allWindows).forEach(observeWindow)
+        strips.values.flatMap(\.allWindows).forEach { observeWindow(id: $0.id, element: $0.element, pid: $0.pid) }
+        // A drag just reached a display that is on: arrange the window once it is dropped.
+        if dragging, newOnes.contains(where: { loose.contains($0.id) }) { scheduleReconcile(after: snapDelay) }
 
         if initial, let id = focusedID, let strip = strip(containing: id), let loc = strip.locate(id) {
             strip.focusedIndex = loc.column
@@ -493,6 +646,7 @@ final class WindowManager {
         if changed || initial || resuming {
             layoutAll()
         }
+        setFocusOff(focusIsOnOffDisplay())
         checkPins()
     }
 
@@ -560,14 +714,14 @@ final class WindowManager {
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
     }
 
-    private func observeWindow(_ window: ManagedWindow) {
-        guard let observer = observers[window.pid], !observedWindows.contains(window.id) else { return }
+    private func observeWindow(id: CGWindowID, element: AXUIElement, pid: pid_t) {
+        guard let observer = observers[pid], !observedWindows.contains(id) else { return }
         let refcon = Unmanaged.passUnretained(self).toOpaque()
         for name in [kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification,
                      kAXWindowMovedNotification, kAXWindowResizedNotification] {
-            AXObserverAddNotification(observer, window.element, name as CFString, refcon)
+            AXObserverAddNotification(observer, element, name as CFString, refcon)
         }
-        observedWindows.insert(window.id)
+        observedWindows.insert(id)
     }
 
     private func handle(_ notification: String, from element: AXUIElement) {
@@ -589,8 +743,13 @@ final class WindowManager {
     /// A managed window moved or resized (by us, an app, or the user). The
     /// check is debounced so a drag in progress is never fought.
     private func windowGeometryChanged(_ element: AXUIElement) {
-        guard isRunning, let id = element.windowID, !floating.contains(id), managedWindow(id) != nil else { return }
-        scheduleSnapCheck(id)
+        guard isRunning, let id = element.windowID, !floating.contains(id) else { return }
+        if managedWindow(id) != nil {
+            scheduleSnapCheck(id)
+        } else if loose.contains(id), WindowSpaces.display(showing: id).map({ strips[$0] != nil }) ?? true {
+            // Dragged to a display that is on: it joins that strip.
+            scheduleReconcile(after: snapDelay)
+        }
     }
 
     private func scheduleSnapCheck(_ id: CGWindowID) {
@@ -632,9 +791,13 @@ final class WindowManager {
         if Date() >= displaysSettleBy, !window.isOffScreen, !SnapBack.close(actual, expected), let from = strip(containing: id),
            let toID = SnapBack.handoverDisplay(for: actual, current: from.displayID,
                                                displays: NSScreen.screens.map { .init(id: $0.displayID, frame: $0.axFrame) }),
-           let to = strips[toID] {
+           strips[toID] != nil || offDisplays.contains(toID) {
             Log.write("handover: window \(id) dropped on display \(toID), was on \(from.displayID)")
             snapBacks[id] = nil
+            guard let to = strips[toID] else {
+                letGo(window, from: from, on: toID)
+                return
+            }
             move(window, from: from, to: to, width: from.columns[from.locate(id)?.column ?? 0].widthFraction)
             return
         }
@@ -678,6 +841,7 @@ final class WindowManager {
     /// Called when the user focuses a window by any means (click, ⌘-Tab…).
     private func focusDidChange() {
         guard isRunning, !isFrozen, !freezeIfAway() else { return }
+        setFocusOff(focusIsOnOffDisplay())
         guard let id = WindowFocus.focusedWindow()?.windowID else {
             updateDecorations()
             return
@@ -1043,6 +1207,11 @@ final class WindowManager {
         // Make sure the model reflects reality before acting on it.
         reconcile()
         guard !isFrozen else { return }
+        // Fresh from `reconcile`. The other shortcuts are paused there, bar one pressed just before.
+        if isFocusOff {
+            if action == .sendToNextDisplay { sendFromOffDisplay() }
+            return
+        }
         // A key pressed again before the last focus change landed acts from its target.
         let focusedID = pendingFocus.focused(reported: WindowFocus.focusedWindow()?.windowID)
         guard let strip = currentStrip(focusedID: focusedID) else { return }
@@ -1193,13 +1362,27 @@ final class WindowManager {
     }
 
     private func sendToNextDisplay(from strip: Strip) {
-        let screens = NSScreen.ordered
-        guard screens.count > 1, let screen = screen(for: strip),
-              let index = screens.firstIndex(of: screen),
+        guard let screen = screen(for: strip), let targetScreen = nextScreen(after: screen),
               let column = strip.focusedColumn, let window = column.active else { return }
-        let targetScreen = screens[(index + 1) % screens.count]
-        guard let target = strips[targetScreen.displayID] else { return }
-        move(window, from: strip, to: target, width: column.widthFraction)
+        if let target = strips[targetScreen.displayID] {
+            move(window, from: strip, to: target, width: column.widthFraction)
+        } else if offDisplays.contains(targetScreen.displayID) {
+            // Land a slide that still moves the window, before it is ours no more.
+            slide.finishNow()
+            animator.cancel(window.id)
+            let size = window.appliedFrame?.size
+            letGo(window, from: strip, on: targetScreen.displayID)
+            unpark(window.element, size: size, on: targetScreen)
+            pendingFocus.request(window.id)
+            WindowFocus.focus(window.element, pid: window.pid)
+            followWithMouse(to: targetScreen)
+        }
+    }
+
+    private func nextScreen(after screen: NSScreen) -> NSScreen? {
+        let screens = NSScreen.ordered
+        guard screens.count > 1, let index = screens.firstIndex(of: screen) else { return nil }
+        return screens[(index + 1) % screens.count]
     }
 
     /// Moves a window into its own new column beside the focused one on another display's
@@ -1207,12 +1390,17 @@ final class WindowManager {
     private func move(_ window: ManagedWindow, from strip: Strip, to target: Strip, width: CGFloat) {
         strip.remove(window.id)
         let newColumn = Column(window: window, width: width)
-        target.columns.insert(newColumn, at: min(target.focusedIndex + 1, target.columns.count))
         // Its old frame belongs to the other display: set the new one even if it looks the same.
         window.appliedFrame = nil
         window.isParked = false
         window.pinDisplay = nil
         layout(strip)
-        focusActive(of: newColumn)
+        insert(newColumn, into: target)
+    }
+
+    /// Adds a column beside the focused one and focuses it.
+    private func insert(_ column: Column, into strip: Strip) {
+        strip.columns.insert(column, at: min(strip.focusedIndex + 1, strip.columns.count))
+        focusActive(of: column)
     }
 }

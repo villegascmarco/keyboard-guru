@@ -80,6 +80,31 @@ final class AppSettingsTests: XCTestCase {
         XCTAssertEqual(AppSettings(defaults: defaults).combo(for: .showHints), Action.showHints.defaultCombo)
     }
 
+    func testDisplaysAreOnUntilSwitchedOff() {
+        let settings = AppSettings(defaults: defaults)
+        XCTAssertTrue(settings.usesWindowManager(on: "A"))
+        XCTAssertTrue(settings.usesWindowManager(on: nil))
+
+        settings.setUsesWindowManager(false, on: "A")
+        XCTAssertFalse(AppSettings(defaults: defaults).usesWindowManager(on: "A"), "remembered")
+        XCTAssertTrue(AppSettings(defaults: defaults).usesWindowManager(on: "B"))
+
+        settings.setUsesWindowManager(true, on: "A")
+        XCTAssertTrue(AppSettings(defaults: defaults).usesWindowManager(on: "A"))
+    }
+
+    func testPausedShortcutsAreNotOurs() {
+        let center = HotKeyCenter.shared
+        let pausable = KeyCombo(kVK_F18, [.control]), always = KeyCombo(kVK_F19, [.control])
+        center.register(pausable, pausable: true) {}
+        center.register(always) {}
+        defer { center.setPaused(false); center.unregisterAll() }
+        XCTAssertNotNil(center.handler(for: pausable))
+        center.setPaused(true)
+        XCTAssertNil(center.handler(for: pausable))
+        XCTAssertNotNil(center.handler(for: always))
+    }
+
     func testConflicts() {
         let settings = AppSettings(defaults: defaults)
         let combo = Action.focusLeft.defaultCombo!

@@ -57,6 +57,9 @@ final class AppSettings: ObservableObject {
     // MARK: Window manager
 
     @Published var windowManagerEnabled: Bool { didSet { defaults.set(windowManagerEnabled, forKey: Keys.wmEnabled) } }
+    /// UUIDs of the displays the window manager leaves alone. Kept as the exceptions, so that a
+    /// display seen for the first time is on.
+    @Published private(set) var offDisplays: Set<String> { didSet { defaults.set(offDisplays.sorted(), forKey: Keys.offDisplays) } }
     @Published var widthPresets: [Double] { didSet { defaults.set(widthPresets, forKey: Keys.widthPresets) } }
     @Published var defaultWidth: Double { didSet { defaults.set(defaultWidth, forKey: Keys.defaultWidth) } }
     @Published var gap: Double { didSet { defaults.set(gap, forKey: Keys.gap) } }
@@ -68,6 +71,14 @@ final class AppSettings: ObservableObject {
     @Published var animateWindows: Bool { didSet { defaults.set(animateWindows, forKey: Keys.animateWindows) } }
     @Published var mouseFollowsFocus: Bool { didSet { defaults.set(mouseFollowsFocus, forKey: Keys.mouseFollowsFocus) } }
     @Published var floatingBundleIDs: [String] { didSet { defaults.set(floatingBundleIDs, forKey: Keys.floatingApps) } }
+
+    func usesWindowManager(on displayUUID: String?) -> Bool {
+        displayUUID.map { !offDisplays.contains($0) } ?? true
+    }
+
+    func setUsesWindowManager(_ on: Bool, on displayUUID: String) {
+        if on { offDisplays.remove(displayUUID) } else { offDisplays.insert(displayUUID) }
+    }
 
     static let defaultWidthPresets: [Double] = [1.0 / 3.0, 0.5, 2.0 / 3.0, 1.0]
 
@@ -81,6 +92,7 @@ final class AppSettings: ObservableObject {
         static let hintAllWindows = "hintAllWindows"
         static let moveMouse = "moveMouseWithDisplayFocus"
         static let wmEnabled = "windowManagerEnabled"
+        static let offDisplays = "windowManagerOffDisplays"
         static let widthPresets = "widthPresets"
         static let defaultWidth = "defaultWidth"
         static let gap = "gap"
@@ -127,6 +139,7 @@ final class AppSettings: ObservableObject {
         hintAllWindows = d.bool(forKey: Keys.hintAllWindows)
         moveMouseWithDisplayFocus = d.bool(forKey: Keys.moveMouse)
         windowManagerEnabled = d.bool(forKey: Keys.wmEnabled)
+        offDisplays = Set(d.stringArray(forKey: Keys.offDisplays) ?? [])
         widthPresets = (d.array(forKey: Keys.widthPresets) as? [Double]) ?? Self.defaultWidthPresets
         defaultWidth = d.double(forKey: Keys.defaultWidth)
         gap = d.double(forKey: Keys.gap)

@@ -13,7 +13,8 @@ final class HotKeyCenter {
     static let shared = HotKeyCenter()
 
     /// Registered shortcuts. Guarded by `lock`: the event tap reads them on its own thread.
-    private var combos: [KeyCombo: () -> Void] = [:]
+    private var combos: [KeyCombo: (pausable: Bool, handler: () -> Void)] = [:]
+    private var paused = false
     private let lock = NSLock()
     private var tap: CFMachPort?
     private var loggedTapFailure = false
@@ -43,8 +44,8 @@ final class HotKeyCenter {
 
     /// Returns false if the shortcut couldn't be registered (only the Carbon fallback can tell).
     @discardableResult
-    func register(_ combo: KeyCombo, handler: @escaping () -> Void) -> Bool {
-        lock.withLock { combos[combo] = handler }
+    func register(_ combo: KeyCombo, pausable: Bool = false, handler: @escaping () -> Void) -> Bool {
+        lock.withLock { combos[combo] = (pausable, handler) }
         return usesEventTap || registerCarbon(combo, handler: handler)
     }
 
@@ -53,10 +54,18 @@ final class HotKeyCenter {
         unregisterCarbon()
     }
 
-    /// The handler of `combo`, if it is one of ours. Hint mode asks, because its own
+    /// While paused, pausable shortcuts go to the app in front (event tap only).
+    func setPaused(_ paused: Bool) {
+        lock.withLock { self.paused = paused }
+    }
+
+    /// The handler of `combo`, if it is one of ours and not paused. Hint mode asks, because its own
     /// tap swallows key presses before this one sees them.
     func handler(for combo: KeyCombo) -> (() -> Void)? {
-        lock.withLock { combos[combo] }
+        lock.withLock {
+            guard let entry = combos[combo], !(paused && entry.pausable) else { return nil }
+            return entry.handler
+        }
     }
 
     // MARK: - Event tap

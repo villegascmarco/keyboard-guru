@@ -56,6 +56,10 @@ enum Action: String, CaseIterable, Codable, Identifiable {
         }
     }
 
+    /// Window shortcuts that work on a display the window manager is off for. The others go to
+    /// the app there.
+    var worksOnOffDisplays: Bool { !requiresWindowManager || self == .sendToNextDisplay }
+
     var title: String {
         switch self {
         case .showHints: return "Show hints"

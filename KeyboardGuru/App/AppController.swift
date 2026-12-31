@@ -22,6 +22,7 @@ final class AppController: ObservableObject {
     private init() {
         hints = HintController(settings: settings)
         windowManager = WindowManager(settings: settings)
+        windowManager.onFocusOffChange = { HotKeyCenter.shared.setPaused($0) }
     }
 
     func launch() {
@@ -90,7 +91,7 @@ final class AppController: ObservableObject {
             // don't swallow keys the rest of the time.
             if action.requiresWindowManager && !windowManager.isRunning { continue }
             guard let combo = settings.combo(for: action), used.insert(combo).inserted else { continue }
-            if !center.register(combo, handler: { [weak self] in self?.perform(action) }) {
+            if !center.register(combo, pausable: !action.worksOnOffDisplays, handler: { [weak self] in self?.perform(action) }) {
                 failed.append(action)
             }
         }

@@ -136,6 +136,7 @@ private struct WindowManagerTab: View {
     @ObservedObject var settings: AppSettings
     @State private var presetsText = ""
     @State private var floatingText = ""
+    @State private var screens = NSScreen.ordered
 
     var body: some View {
         Form {
@@ -147,6 +148,27 @@ private struct WindowManagerTab: View {
                 Text("Windows are laid out as columns on a horizontal strip per display. The strip scrolls to keep the focused window in view.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            Section("Use the window manager on") {
+                ForEach(Array(screens.enumerated()), id: \.element.displayID) { index, screen in
+                    if let uuid = screen.displayUUID {
+                        Toggle(isOn: Binding(
+                            get: { settings.usesWindowManager(on: uuid) },
+                            set: { settings.setUsesWindowManager($0, on: uuid) }
+                        )) {
+                            Text(screen.localizedName)
+                            Text(detail(of: screen, at: index))
+                        }
+                    }
+                }
+                Text(screens.contains { settings.usesWindowManager(on: $0.displayUUID) }
+                     ? "Windows on the other displays are left alone. Hints work on every display."
+                     : "No display selected, so windows won't be arranged. Hints still work.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                screens = NSScreen.ordered
             }
             Section("Size") {
                 TextField("Width presets (%)", text: $presetsText)
@@ -204,6 +226,21 @@ private struct WindowManagerTab: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    /// Tells displays of the same model apart.
+    private func detail(of screen: NSScreen, at index: Int) -> String {
+        var parts = ["\(Int(screen.frame.width)) × \(Int(screen.frame.height))"]
+        let sideBySide = zip(screens, screens.dropFirst()).allSatisfy { $0.frame.maxX <= $1.frame.minX + 1 }
+        if sideBySide, screens.count > 1 {
+            switch index {
+            case 0: parts.insert("Left", at: 0)
+            case screens.count - 1: parts.insert("Right", at: 0)
+            default: parts.insert(screens.count == 3 ? "Middle" : "\(index + 1) of \(screens.count) from the left", at: 0)
+            }
+        }
+        if screen == NSScreen.screens.first { parts.append("main display") }
+        return parts.joined(separator: " · ")
     }
 
     private func savePresets() {

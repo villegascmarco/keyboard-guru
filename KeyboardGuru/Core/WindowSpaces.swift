@@ -99,7 +99,8 @@ enum WindowSpaces {
                    putWindows: unsafeBitCast(operation, to: PutWindowsOperation.Type.self))
     }()
 
-    private static func uuid(of display: CGDirectDisplayID) -> String? {
+    /// Names the physical display, unlike its ID across restarts and reconnects.
+    static func uuid(of display: CGDirectDisplayID) -> String? {
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(display)?.takeRetainedValue() else { return nil }
         return CFUUIDCreateString(nil, uuid) as String?
     }
